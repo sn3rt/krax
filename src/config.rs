@@ -235,16 +235,40 @@ impl Default for BorderConfig {
     }
 }
 
-/// How long floats take to dissolve in and out (`krax.animations`), in
-/// milliseconds; 0 makes that direction instant.
+/// How a float comes and goes (`krax.animations.style`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnimStyle {
+    /// Matrix rain falls down it, uncovering it as it opens and wiping it
+    /// away as it closes, as 0xin's windows do (`rain`).
+    Rain,
+    /// It breaks into pieces that lift off and fade, as buff clears a
+    /// screen, and opening plays that backwards (`dissolve`).
+    Dissolve,
+}
+
+impl AnimStyle {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "rain" => Some(AnimStyle::Rain),
+            "dissolve" => Some(AnimStyle::Dissolve),
+            _ => None,
+        }
+    }
+}
+
+/// How floats come and go (`krax.animations`): how long each way takes in
+/// milliseconds (0 makes that direction instant), in what style, and in
+/// which colours.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Animations {
-    /// Opening or showing: the pieces fall into place.
+    /// Opening or showing.
     pub show: u32,
-    /// Hiding or closing: the float breaks apart.
+    /// Hiding or closing.
     pub hide: u32,
-    /// What the pieces glow in; the active border colour when unset.
-    pub tint: Option<Color>,
+    pub style: AnimStyle,
+    /// The colours the rain falls in, one per column; the active border
+    /// colour when empty.
+    pub colors: Vec<Color>,
 }
 
 impl Animations {
@@ -259,7 +283,7 @@ impl Animations {
             Animations {
                 show: 0,
                 hide: 0,
-                tint: None,
+                ..Self::default()
             }
         }
     }
@@ -267,10 +291,12 @@ impl Animations {
 
 impl Default for Animations {
     fn default() -> Self {
+        // 0xin's timings: long enough to see the rain fall.
         Animations {
-            show: 350,
-            hide: 400,
-            tint: None,
+            show: 360,
+            hide: 380,
+            style: AnimStyle::Rain,
+            colors: Vec::new(),
         }
     }
 }

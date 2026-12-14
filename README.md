@@ -74,8 +74,8 @@ krax.on.pane_exit(function(ev) end)              -- attach, detach, session_crea
                                                  -- pane_exit, cwd, title, bell, float_show, float_hide
 ```
 
-- **Floats:** set `command` (a string or an argv list), `cwd` (`"pane"`, `"session"` or a path), `width` and `height` in percent, optional `x` and `y`, plus `title`, `per_cwd` (one instance per directory), `close_on_exit` and `animate`. Hiding a float keeps its program running. One float is up at a time: showing another hides the one that was up (it dissolves out as the new one dissolves in). Ad-hoc floats from `krax float` open on top of it instead, so a picker a program opens keeps its parent in view.
-- **Float animations:** a float breaks into pieces when it hides or closes, and the same effect plays backwards when it opens. See [Float animations](#float-animations).
+- **Floats:** set `command` (a string or an argv list), `cwd` (`"pane"`, `"session"` or a path), `width` and `height` in percent, optional `x` and `y`, plus `title`, `per_cwd` (one instance per directory), `close_on_exit` and `animate`. Hiding a float keeps its program running. One float is up at a time: showing another hides the one that was up (the rain wipes it as it uncovers the new one). Ad-hoc floats from `krax float` open on top of it instead, so a picker a program opens keeps its parent in view.
+- **Float animations:** floats come and go in Matrix rain, like 0xin's windows. See [Float animations](#float-animations).
 - **Errors:**
   - `krax config check [path]` loads a config and reports problems.
   - A raise while loading the config is fatal and names file and line.
@@ -89,27 +89,29 @@ krax.on.pane_exit(function(ev) end)              -- attach, detach, session_crea
 
 ## Float animations
 
-A float that hides or closes breaks apart: border, title and content lift
-off in ribbons, shimmer into Matrix glyphs, fade into whatever is beneath and
-leave short trails. Opening plays the same effect backwards, so the pieces
-fall into place. It is krax's own port of [buff](../buff)'s animated clear.
+Floats come and go in Matrix rain, the same as 0xin's windows. Each column
+has a head that falls from the top, a little sooner or later and faster or
+slower than its neighbours, with a fading, gappy trail of flickering glyphs
+behind it. Opening, the rain uncovers the float from the top down and tints
+it as it passes. Hiding or closing, it wipes the float away from the top
+down, over whatever is beneath. Every run falls a little differently.
 
 ```lua
-krax.animations = { show = 350, hide = 400 }  -- milliseconds; 0 makes that direction instant
-krax.animations = { tint = "#00ff66" }          -- what pieces glow in (default: border.active)
-krax.animations = false                         -- every float appears and goes at once
-krax.floats.picker = { command = "fzf", animate = false }  -- just this one
+krax.animations = { show = 360, hide = 380 }             -- milliseconds; 0 makes that direction instant
+krax.animations = { colors = { "#00ff66", "#7aa2f7" } }  -- one per column (default: border.active)
+krax.animations = { style = "dissolve" }                 -- buff's clear instead: pieces lift off and fade
+krax.animations = false                                  -- every float appears and goes at once
+krax.floats.picker = { command = "fzf", animate = false } -- just this one
 ```
 
 - The change takes effect at once: focus, keys and `krax api floats` see a
-  hidden float as hidden while it is still dissolving on screen.
-- Toggling again mid-way turns the animation round from the frame it is on.
+  hidden float as hidden while the rain is still falling on screen.
+- Toggling again mid-way turns round within the same run.
 - `krax float --no-animate -- cmd` opens an ad-hoc float without it.
-- Pieces fade toward the colours of the terminal you attach from: krax asks
-  it with OSC 10/11/4 when attaching. Programs in panes get the same colours
-  when they ask (buff, fex, editors).
-- Images in a float vanish cell by cell as it breaks apart, and come back
-  once it has fully opened.
+- The rain fades toward the colours of the terminal you attach from: krax
+  asks it with OSC 10/11/4 when attaching. Programs in panes get the same
+  colours when they ask (buff, fex, editors).
+- Images in a float are uncovered and wiped with it, cell by cell.
 
 ## Images
 

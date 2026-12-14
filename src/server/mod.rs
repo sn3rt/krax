@@ -10,6 +10,7 @@ pub mod images;
 pub mod input;
 pub mod layout;
 pub mod pty;
+pub mod rain;
 pub mod render;
 pub mod state;
 pub mod term;

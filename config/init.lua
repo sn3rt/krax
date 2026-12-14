@@ -35,10 +35,11 @@ krax.floats.claude = { command = "claude", cwd = "pane", per_cwd = true, width =
 krax.floats.lazygit = { command = "lazygit", cwd = "pane", width = 95, height = 95 }
 -- krax.floats.scratch = false     -- remove the default alt+f scratch shell
 
--- Floats break into pieces when they hide or close, and fall back into
--- place when they open (milliseconds; 0 = instant, or `false` for none).
--- A float with `animate = false` always appears and goes at once.
-krax.animations = { show = 350, hide = 400 }
+-- Floats come and go in Matrix rain (milliseconds; 0 = instant, or `false`
+-- for none). `colors` gives each column one of them (default: the active
+-- border's); `style = "dissolve"` uses buff's clear instead. A float with
+-- `animate = false` always appears and goes at once.
+krax.animations = { show = 360, hide = 380, style = "rain" }
 
 -- Status bar.
 krax.status.position = "bottom"

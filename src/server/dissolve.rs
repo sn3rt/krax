@@ -1,8 +1,12 @@
-//! The float dissolve: a float breaks into pieces that lift off, shimmer
+//! How floats come and go (`krax.animations`), and the `dissolve` style.
+//!
+//! Two styles share one clock (`Anim`): `rain` (the default, in `rain.rs`),
+//! where Matrix rain falls down the float uncovering or wiping it, and
+//! `dissolve`, where the float breaks into pieces that lift off, shimmer
 //! into Matrix glyphs, fade and leave short trails — and opening plays the
 //! same thing backwards, so the pieces fall into place.
 //!
-//! The motion is krax's own port of buff's upward Matrix clear: every cell
+//! The dissolve is krax's own port of buff's upward Matrix clear: every cell
 //! lifts off at a moment set by its column (smoothed with its neighbours, so
 //! columns peel away in ribbons) and its row, accelerates upward, and fades
 //! toward the background of whatever it is passing over. A frame is a pure
@@ -13,6 +17,7 @@
 //! from what it holds, so a float whose program is still drawing while it
 //! opens keeps the same choreography.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use compact_str::CompactString;
@@ -21,6 +26,8 @@ use super::color::{self, Rgb};
 use super::grid::{Cell, Color, Grid, Style, attr};
 use super::images;
 use super::layout::Rect;
+use super::rain::{self, Rain};
+use crate::config::AnimStyle;
 use crate::proto::HostColors;
 
 /// What a piece shimmers into while it is in the air.
@@ -47,21 +54,37 @@ pub enum Dir {
     Out,
 }
 
-/// A float's animation: which way, since when, and for how long.
+/// A float's animation: which way, since when, for how long, and which run
+/// (each falls a little differently).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Anim {
     pub dir: Dir,
     pub start: Instant,
     pub ms: u32,
+    pub seed: u64,
+}
+
+/// A new seed for every run, so no two fall alike.
+fn next_seed() -> u64 {
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    let n = RUNS.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    mix64(n.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ nanos)
 }
 
 impl Anim {
     /// Start one that runs `dir`. If `prev` was still running the other way,
-    /// carry on from the frame it was showing instead of starting over.
+    /// carry on from the frame it was showing (in the same run) instead of
+    /// starting over.
     pub fn begin(dir: Dir, ms: u32, prev: Option<Anim>, now: Instant) -> Anim {
         let ms = ms.max(1);
         let mut start = now;
+        let mut seed = None;
         if let Some(p) = prev.filter(|p| !p.done(now)) {
+            seed = Some(p.seed);
             // The frame drawn is `t = p` going out and `1 − p` coming in, so
             // the same frame the other way is at progress `1 − p` either way.
             let p_new = if p.dir == dir {
@@ -75,7 +98,12 @@ impl Anim {
                 ))
                 .unwrap_or(now);
         }
-        Anim { dir, start, ms }
+        Anim {
+            dir,
+            start,
+            ms,
+            seed: seed.unwrap_or_else(next_seed),
+        }
     }
 
     /// How far along it is, 0..=1.
@@ -95,23 +123,58 @@ impl Anim {
             Dir::In => 1.0 - self.progress(now),
         }
     }
+
+    /// The rain at this moment, on the curves 0xin and hexe use: quick then
+    /// settling as it opens, slow-quick-slow as it closes.
+    pub fn rain(&self, now: Instant) -> Rain {
+        let p = self.progress(now);
+        let showing = self.dir == Dir::In;
+        let eased = if showing {
+            1.0 - (1.0 - p) * (1.0 - p)
+        } else if p < 0.5 {
+            2.0 * p * p
+        } else {
+            1.0 - (-2.0 * p + 2.0).powi(2) / 2.0
+        };
+        let elapsed = now.saturating_duration_since(self.start).as_millis();
+        Rain {
+            showing,
+            p: eased,
+            seed: (self.seed ^ (self.seed >> 32)) as u32,
+            elapsed_ms: elapsed.min(u32::MAX as u128) as u32,
+        }
+    }
 }
 
-/// Everything a frame of the dissolve needs besides the float itself.
+/// Everything a frame needs besides the float itself.
 pub struct Fx<'a> {
     /// The client's terminal colours, to blend with.
     pub host: &'a HostColors,
-    /// The colour pieces glow in while they lift.
-    pub tint: Rgb,
-    /// The float's own seed, so its choreography stays the same.
-    pub seed: u64,
+    /// The colours the rain falls in, one per column (the dissolve glows in
+    /// the first). Never empty.
+    pub colors: &'a [Rgb],
     /// Where pieces may be drawn, in frame coordinates (the session area).
     pub clip: Rect,
 }
 
-/// A float's seed, from its id.
-pub fn seed_for(id: u32) -> u64 {
-    mix64(u64::from(id).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x6b72_6178)
+/// Draw `source` — the whole float, its top-left at (`x0`, `y0`) — into
+/// `frame`, which already holds everything beneath it, as `anim` has it at
+/// `now`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw(
+    frame: &mut Grid,
+    source: &Grid,
+    x0: u16,
+    y0: u16,
+    anim: &Anim,
+    now: Instant,
+    style: AnimStyle,
+    fx: &Fx<'_>,
+) {
+    match style {
+        AnimStyle::Rain => rain::apply(frame, source, x0, y0, &anim.rain(now), fx),
+        AnimStyle::Dissolve => apply(frame, source, x0, y0, anim.t(now), anim.seed, fx),
+    }
 }
 
 /// When and how one cell moves.
@@ -194,20 +257,21 @@ impl Overlay {
 /// `frame` at progress `t`. `frame` must already hold everything beneath
 /// the float: cells the float no longer covers show it, and pieces fade
 /// toward its colours. At `t >= 1` nothing is drawn.
-pub fn apply(frame: &mut Grid, source: &Grid, x0: u16, y0: u16, t: f32, fx: &Fx<'_>) {
+pub fn apply(frame: &mut Grid, source: &Grid, x0: u16, y0: u16, t: f32, seed: u64, fx: &Fx<'_>) {
     let t = t.clamp(0.0, 1.0);
     if t >= 1.0 || source.cols == 0 || source.rows == 0 || fx.clip.w == 0 || fx.clip.h == 0 {
         return;
     }
     let mut overlay = Overlay::new(fx.clip);
     let tick = (t * 18.0) as u64;
-    let head = color::lerp(fx.tint, [255, 255, 255], 0.45);
+    let tint = fx.colors.first().copied().unwrap_or([0, 255, 102]);
+    let head = color::lerp(tint, [255, 255, 255], 0.45);
 
     // Column ribbons: each column's own delay, blended with its neighbours'.
     let cols = source.cols as usize;
-    let raw: Vec<f32> = (0..cols).map(|c| unit(fx.seed, c as u64, 0, 1)).collect();
+    let raw: Vec<f32> = (0..cols).map(|c| unit(seed, c as u64, 0, 1)).collect();
     let speed: Vec<f32> = (0..cols)
-        .map(|c| 0.85 + unit(fx.seed, c as u64, 0, 2) * 0.60)
+        .map(|c| 0.85 + unit(seed, c as u64, 0, 2) * 0.60)
         .collect();
     let delay: Vec<f32> = (0..cols)
         .map(|c| {
@@ -229,7 +293,7 @@ pub fn apply(frame: &mut Grid, source: &Grid, x0: u16, y0: u16, t: f32, fx: &Fx<
                 continue;
             }
             let (x, y) = ((x0 + col) as i32, (y0 + row) as i32);
-            let s = schedule(fx.seed, col, row, rows_f, top, &delay, &speed);
+            let s = schedule(seed, col, row, rows_f, top, &delay, &speed);
             if t <= 0.0001 || t <= s.start {
                 // Still in place, exactly as the float shows it.
                 overlay.place(x, y, cell.clone(), 2);
@@ -245,7 +309,7 @@ pub fn apply(frame: &mut Grid, source: &Grid, x0: u16, y0: u16, t: f32, fx: &Fx<
             let (fg0, bg0) = cell_rgb(cell, fx.host);
 
             if let Some(under) = under_bg(frame, x, cy, fx.host) {
-                let mut fg = color::lerp(fg0, fx.tint, (p * 2.4).min(1.0) * TINT_STRENGTH);
+                let mut fg = color::lerp(fg0, tint, (p * 2.4).min(1.0) * TINT_STRENGTH);
                 if p < 0.18 {
                     let flash = (1.0 - p / 0.18) * 0.45 * TINT_STRENGTH;
                     fg = color::lerp(fg, head, flash);
@@ -274,7 +338,7 @@ pub fn apply(frame: &mut Grid, source: &Grid, x0: u16, y0: u16, t: f32, fx: &Fx<
 
             // A short wake of glyphs below the piece.
             if lift >= 0.65 && cell.text.trim() != "" {
-                let trail_tint = fx.tint;
+                let trail_tint = tint;
                 for k in 1..=(lift.floor() as u8).min(TRAIL_LENGTH) {
                     let ty = cy + k as i32;
                     if ty > y {
@@ -473,11 +537,12 @@ mod tests {
         g
     }
 
+    const GREEN: [Rgb; 1] = [[0, 255, 102]];
+
     fn fx(host: &HostColors) -> Fx<'_> {
         Fx {
             host,
-            tint: [0, 255, 102],
-            seed: seed_for(7),
+            colors: &GREEN,
             clip: Rect::new(0, 1, 20, 8),
         }
     }
@@ -485,7 +550,7 @@ mod tests {
     fn drawn(src: &Grid, t: f32) -> Grid {
         let host = HostColors::default();
         let mut frame = beneath();
-        apply(&mut frame, src, 4, 3, t, &fx(&host));
+        apply(&mut frame, src, 4, 3, t, 7, &fx(&host));
         frame
     }
 
@@ -603,16 +668,20 @@ mod tests {
             dir: Dir::Out,
             start: t0,
             ms: 400,
+            seed: 42,
         };
         let now = t0 + Duration::from_millis(100);
         let back = Anim::begin(Dir::In, 400, Some(out), now);
         assert!((back.t(now) - out.t(now)).abs() < 0.01);
+        assert_eq!(back.seed, 42, "the same run turns round");
         let quicker = Anim::begin(Dir::In, 200, Some(out), now);
         assert!((quicker.t(now) - out.t(now)).abs() < 0.01);
         // A finished one starts from scratch.
         let late = t0 + Duration::from_millis(500);
         let fresh = Anim::begin(Dir::In, 400, Some(out), late);
         assert_eq!(fresh.t(late), 1.0);
+        assert_ne!(fresh.seed, 42, "a new run falls differently");
+        assert_ne!(fresh.seed, Anim::begin(Dir::In, 400, None, late).seed);
         assert!(fresh.done(late + Duration::from_millis(400)));
     }
 }

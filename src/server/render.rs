@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use super::dissolve::{self, Anim, Dir, Fx, seed_for};
+use super::dissolve::{self, Anim, Dir, Fx};
 use super::images::{self, ImageIds, ImageUse};
 use super::layout::PaneId;
 use std::time::{Duration, Instant};
@@ -264,15 +264,20 @@ impl State {
         // Floats, bottom to top; one that is dissolving in or out is drawn
         // on its own first, then broken up over what is beneath it.
         let now = Instant::now();
-        let tint = c
-            .colors
-            .resolve(self.config.animations.tint.unwrap_or(border.active), false);
-        let clip = Rect::new(0, area_y, s.cols.min(c.cols), s.rows.min(usable_rows));
-        let fx = |seed| Fx {
+        let anims = &self.config.animations;
+        let colors: Vec<_> = if anims.colors.is_empty() {
+            vec![c.colors.resolve(border.active, false)]
+        } else {
+            anims
+                .colors
+                .iter()
+                .map(|&k| c.colors.resolve(k, false))
+                .collect()
+        };
+        let fx = Fx {
             host: &c.colors,
-            tint,
-            seed,
-            clip,
+            colors: &colors,
+            clip: Rect::new(0, area_y, s.cols.min(c.cols), s.rows.min(usable_rows)),
         };
         let mut float_inner: Option<Rect> = None;
         let mut float_arriving = false;
@@ -285,7 +290,7 @@ impl State {
                     let at = Rect::new(0, 0, r.w, r.h);
                     self.draw_float(&mut alone, f, at, 0, focused, graphics, &mut uses);
                     let (x, y) = (r.x, r.y + area_y);
-                    dissolve::apply(&mut grid, &alone, x, y, a.t(now), &fx(seed_for(f.id)));
+                    dissolve::draw(&mut grid, &alone, x, y, &a, now, anims.style, &fx);
                     float_arriving |= focused;
                 }
                 None => self.draw_float(&mut grid, f, r, area_y, focused, graphics, &mut uses),
@@ -297,7 +302,7 @@ impl State {
         // Floats that have closed, still breaking apart.
         for g in s.ghosts.iter().filter(|g| g.area == area) {
             let (x, y) = (g.rect.x, g.rect.y + area_y);
-            dissolve::apply(&mut grid, &g.cells, x, y, g.anim.t(now), &fx(g.seed));
+            dissolve::draw(&mut grid, &g.cells, x, y, &g.anim, now, anims.style, &fx);
         }
 
         // Where the focused pane is drawn.
@@ -521,7 +526,6 @@ impl State {
             rect: r,
             cells,
             anim,
-            seed: seed_for(f.id),
         })
     }
 

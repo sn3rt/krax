@@ -93,7 +93,6 @@ pub struct Ghost {
     pub rect: Rect,
     pub cells: Grid,
     pub anim: Anim,
-    pub seed: u64,
 }
 
 pub struct Session {
@@ -682,7 +681,7 @@ impl State {
         let Some(i) = s.floats.iter().position(|f| f.id == fid) else {
             return;
         };
-        let anims = self.config.animations;
+        let anims = self.config.animations.clone();
         let ghost = self.ghost_of(sid, i, &anims);
         let Some(s) = self.session_mut(sid) else {
             return;
@@ -1001,7 +1000,7 @@ impl State {
         } else {
             String::new()
         };
-        let anims = self.config.animations;
+        let anims = self.config.animations.clone();
         let s = self.session_mut(sid).ok_or("no such session")?;
         let found = s.floats.iter().position(|f| f.name == name && f.key == key);
         let mut hidden = Vec::new();
@@ -1105,7 +1104,7 @@ impl State {
         )?;
         let id = self.next_id();
         let title = spec.title.clone().unwrap_or_else(|| name.clone());
-        let anims = self.config.animations;
+        let anims = self.config.animations.clone();
         let s = self.session_mut(sid).ok_or("no such session")?;
         for j in 0..s.floats.len() {
             if s.floats[j].name == name {
@@ -1135,7 +1134,7 @@ impl State {
     }
 
     pub fn hide_all_floats(&mut self, sid: SessionId) {
-        let anims = self.config.animations;
+        let anims = self.config.animations.clone();
         if let Some(s) = self.session_mut(sid) {
             for i in 0..s.floats.len() {
                 s.set_float_visible(i, false, &anims);

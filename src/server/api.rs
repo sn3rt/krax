@@ -178,7 +178,7 @@ impl State {
             "focus" => {
                 let pid = self.resolve_pane(arg(0))?;
                 let (sid, loc) = self.locate(pid).ok_or("no such pane")?;
-                let anims = self.config.animations;
+                let anims = self.config.animations.clone();
                 let s = self.session_mut(sid).ok_or("no such session")?;
                 match loc {
                     Loc::Tab(ti) => {

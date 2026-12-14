@@ -440,12 +440,12 @@ fn kitty_images_reach_the_outer_terminal_and_hide_under_floats() {
     k.wait_for("images back", || drawn(&k, "outer") == expected);
 }
 
-/// Whether `screen` shows a piece of a dissolving float (the glyphs pieces
-/// shimmer into; nothing else on these screens draws katakana).
+/// Whether `screen` shows a float coming or going (the rain's and the
+/// dissolve's glyphs; nothing else on these screens draws katakana).
 fn shows_pieces(screen: &str) -> bool {
     screen
         .chars()
-        .any(|c| ('\u{ff71}'..='\u{ff89}').contains(&c) || "▓▒░".contains(c))
+        .any(|c| ('\u{ff71}'..='\u{ff9d}').contains(&c) || "▓▒░".contains(c))
 }
 
 /// Watch `server`'s screen for `ms` and report whether pieces ever showed.
@@ -460,10 +460,10 @@ fn saw_pieces(k: &Krax, server: &str, ms: u64) -> bool {
     false
 }
 
-/// Floats dissolve in when shown, break apart when hidden and when their
+/// Floats rain in when shown, are wiped away when hidden and when their
 /// program exits — while the API reports the new state at once.
 #[test]
-fn floats_dissolve_in_and_out() {
+fn floats_rain_in_and_out() {
     let k = Krax::new("dissolve");
     let dir = k.root.join("config").join("krax");
     std::fs::create_dir_all(&dir).unwrap();

@@ -23,7 +23,9 @@ use mlua::chunk::ChunkMode;
 use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, UserData, UserDataMethods, Value};
 use serde_json::Value as Json;
 
-use crate::config::{Action, Animations, Binding, Config, FloatCwd, FloatSpec, StatusPosition};
+use crate::config::{
+    Action, AnimStyle, Animations, Binding, Config, FloatCwd, FloatSpec, StatusPosition,
+};
 use crate::keys::Chord;
 use crate::server::api::REMOTE_VERBS;
 use crate::server::grid::{Color, Style, attr};
@@ -637,8 +639,8 @@ fn float_from_table(t: &Table) -> Result<FloatSpec, String> {
     Ok(spec)
 }
 
-/// `krax.animations = { show = ms, hide = ms, tint = "#rrggbb" }`; anything
-/// it does not name keeps its default.
+/// `krax.animations = { show = ms, hide = ms, style = "rain", colors = {…} }`;
+/// anything it does not name keeps its default.
 fn read_animations(t: &Table, anims: &mut Animations, warnings: &mut Vec<String>) {
     for pair in t.pairs::<Value, Value>() {
         let Ok((k, v)) = pair else { continue };
@@ -655,25 +657,53 @@ fn read_animations(t: &Table, anims: &mut Animations, warnings: &mut Vec<String>
         let slot = match key.as_str() {
             "show" => &mut anims.show,
             "hide" => &mut anims.hide,
-            "tint" => {
-                match &v {
-                    Value::String(s) => match Color::parse(&s.to_string_lossy()) {
-                        Some(c) => anims.tint = Some(c),
-                        None => warnings.push(format!(
-                            "krax.animations.tint: bad color '{}'",
-                            s.to_string_lossy()
-                        )),
-                    },
-                    other => warnings.push(format!(
-                        "krax.animations.tint: expected a color string, got {}",
-                        other.type_name()
+            "style" => {
+                let name = match &v {
+                    Value::String(s) => s.to_string_lossy(),
+                    other => other.type_name().to_string(),
+                };
+                match AnimStyle::from_name(&name) {
+                    Some(style) => anims.style = style,
+                    None => warnings.push(format!(
+                        "krax.animations.style: '{name}' is not a style; use \"rain\" or \"dissolve\""
                     )),
                 }
                 continue;
             }
+            "colors" => {
+                let names: Vec<String> = match &v {
+                    Value::String(s) => vec![s.to_string_lossy()],
+                    Value::Table(list) => list
+                        .sequence_values::<Value>()
+                        .filter_map(Result::ok)
+                        .map(|c| match c {
+                            Value::String(s) => s.to_string_lossy(),
+                            other => other.type_name().to_string(),
+                        })
+                        .collect(),
+                    other => {
+                        warnings.push(format!(
+                            "krax.animations.colors: expected a color or a list of them, got {}",
+                            other.type_name()
+                        ));
+                        continue;
+                    }
+                };
+                let mut colors = Vec::new();
+                for name in names {
+                    match Color::parse(&name) {
+                        Some(c) => colors.push(c),
+                        None => {
+                            warnings.push(format!("krax.animations.colors: bad color '{name}'"))
+                        }
+                    }
+                }
+                anims.colors = colors;
+                continue;
+            }
             other => {
                 warnings.push(format!(
-                    "krax.animations has no '{other}'; it takes show, hide and tint"
+                    "krax.animations has no '{other}'; it takes show, hide, style and colors"
                 ));
                 continue;
             }
@@ -823,12 +853,19 @@ mod tests {
         assert_eq!(cfg.animations.show, Animations::default().show);
 
         let (_, cfg) = host_with(
-            "local krax = require('krax')\nkrax.animations = { show = 0, tint = '#00ff66' }",
+            "local krax = require('krax')\nkrax.animations = { show = 0, style = 'dissolve', colors = { '#00ff66', 'blue' } }",
         )
         .unwrap();
         assert_eq!(cfg.animations.show, 0);
         assert_eq!(cfg.animations.hide, Animations::default().hide);
-        assert_eq!(cfg.animations.tint, Some(Color::Rgb(0, 255, 102)));
+        assert_eq!(cfg.animations.style, AnimStyle::Dissolve);
+        assert_eq!(
+            cfg.animations.colors,
+            [Color::Rgb(0, 255, 102), Color::Idx(4)]
+        );
+        let (_, cfg) = host_with("require('krax').animations.colors = '#ff0000'").unwrap();
+        assert_eq!(cfg.animations.colors, [Color::Rgb(255, 0, 0)]);
+        assert_eq!(cfg.animations.style, AnimStyle::Rain);
 
         let (_, cfg) = host_with("require('krax').animations = false").unwrap();
         assert_eq!(cfg.animations, Animations::all(false));
@@ -839,7 +876,7 @@ mod tests {
     #[test]
     fn bad_animation_settings_are_reported_and_keep_the_default() {
         let (host, cfg) = host_with(
-            "local krax = require('krax')\nkrax.animations = { show = 99999, hide = 'slow', fade = 1 }",
+            "local krax = require('krax')\nkrax.animations = { show = 99999, hide = 'slow', fade = 1, style = 'snow' }",
         )
         .unwrap();
         assert_eq!(cfg.animations, Animations::default());
@@ -850,6 +887,7 @@ mod tests {
             "{w}"
         );
         assert!(w.contains("krax.animations has no 'fade'"), "{w}");
+        assert!(w.contains("'snow' is not a style"), "{w}");
     }
 
     #[test]
