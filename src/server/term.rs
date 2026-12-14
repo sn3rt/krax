@@ -1,6 +1,7 @@
 //! A pane's terminal state: libghostty-vt plus the bits a multiplexer needs
-//! (effects, encoders for keys/paste/mouse/focus, a cell cache for rendering).
-//! Adapted from forn's `term.rs` without the GPU and image paths.
+//! (effects, encoders for keys/paste/mouse/focus, a cell cache for rendering,
+//! and the kitty-graphics placements the compositor re-emits).
+//! Adapted from forn's `term.rs` without the GPU paths.
 
 use std::cell::{Cell as StdCell, RefCell};
 use std::rc::Rc;
@@ -10,10 +11,11 @@ use libghostty_vt::{
     Terminal, effect,
     fmt::{Format, Formatter},
     focus, key,
+    kitty::graphics::{ImageFormat, PlacementIterator},
     mode::Mode,
     mouse,
     point::{Coordinate, Point},
-    render::{CellIterator, Dirty, RenderState, RowIterator},
+    render::{CellIterator, Dirty, ImageIterator, ImageProtocol, RenderState, RowIterator},
     report::SizeReportSize,
     screen::{CellContentTag, CellWide},
     style::{StyleColor, Underline},
@@ -21,7 +23,7 @@ use libghostty_vt::{
 };
 
 use super::grid::{self, Cell, CursorShape, attr};
-use super::pty::{CELL_H, CELL_W};
+use super::pty::CellPx;
 use crate::keys::{KeyCode, KeyEvent, KeyKind, Mods};
 use crate::proto::{MouseButton, MouseKind};
 
@@ -55,9 +57,57 @@ pub struct PaneCursor {
     pub blink: bool,
 }
 
+/// Where one kitty-graphics image shows in a pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImagePlacement {
+    pub image_id: u32,
+    pub placement_id: u32,
+    /// A virtual placement (`U=1`): the pane's own placeholder cells say
+    /// where it shows, so `col`/`row` are unused.
+    pub is_virtual: bool,
+    /// Top-left cell in the viewport; may be negative when partly scrolled off.
+    pub col: i32,
+    pub row: i32,
+    pub cols: u32,
+    pub rows: u32,
+    /// Below the text (`z < 0`): only blank cells show the image.
+    pub below_text: bool,
+}
+
+/// Where the render state draws an image: what a libghostty-based terminal
+/// such as forn puts on screen (virtual placements resolved from their
+/// placeholder cells included).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawnImage {
+    pub image_id: u32,
+    pub col: i32,
+    pub row: i32,
+    pub cols: u32,
+    pub rows: u32,
+}
+
+/// Decoded pixels of one image, ready to send on.
+pub struct ImagePixels {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Bytes one pane may keep in kitty images.
+const IMAGE_STORAGE_LIMIT: u64 = 64 * 1024 * 1024;
+
+fn ensure_sys_initialized() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = libghostty_vt::sys::PNG_DECODER
+            .install_with(|| Box::leak(Box::new(libghostty_vt::sys::RustPngDecoder::new())));
+    });
+}
+
 struct Collector {
     queue: Rc<RefCell<Vec<TermEffect>>>,
     size: Rc<StdCell<(u16, u16)>>,
+    cell: Rc<StdCell<CellPx>>,
 }
 
 impl effect::OnPtyWrite for Collector {
@@ -97,11 +147,12 @@ impl effect::OnPwdChanged for Collector {
 impl effect::OnSize for Collector {
     fn on_size(&mut self, _t: &Terminal<'_>) -> Option<SizeReportSize> {
         let (cols, rows) = self.size.get();
+        let cell = self.cell.get();
         Some(SizeReportSize {
             rows,
             columns: cols,
-            cell_width: CELL_W as u32,
-            cell_height: CELL_H as u32,
+            cell_width: cell.w as u32,
+            cell_height: cell.h as u32,
         })
     }
 }
@@ -169,6 +220,12 @@ pub struct Term {
     mouse_encoder: mouse::Encoder<'static>,
     effects: Rc<RefCell<Vec<TermEffect>>>,
     size: Rc<StdCell<(u16, u16)>>,
+    cell: Rc<StdCell<CellPx>>,
+    kitty_iter: PlacementIterator<'static>,
+    image_iter: ImageIterator<'static>,
+    placements: Vec<ImagePlacement>,
+    drawn: Vec<DrawnImage>,
+    placements_gen: u64,
     cols: u16,
     rows: u16,
     cache: Vec<Cell>,
@@ -179,24 +236,37 @@ pub struct Term {
 }
 
 impl Term {
-    pub fn new(cols: u16, rows: u16, scrollback: usize) -> Result<Self, String> {
+    pub fn new(
+        cols: u16,
+        rows: u16,
+        scrollback: usize,
+        cell: CellPx,
+        images: bool,
+    ) -> Result<Self, String> {
+        ensure_sys_initialized();
         let cols = cols.max(2);
         let rows = rows.max(1);
         let err = |e: libghostty_vt::error::Error| format!("libghostty-vt: {e:?}");
         let mut terminal = Terminal::new(cols, rows).map_err(err)?;
         terminal
-            .resize(cols, rows, CELL_W as u32, CELL_H as u32)
+            .resize(cols, rows, cell.w as u32, cell.h as u32)
             .map_err(err)?;
         terminal
             .set_scrollback_max_lines(Some(scrollback))
             .map_err(err)?;
+        // A limit of 0 refuses every image, so programs fall back to text.
+        terminal
+            .set_kitty_image_storage_limit(Some(if images { IMAGE_STORAGE_LIMIT } else { 0 }))
+            .map_err(err)?;
 
         let effects = Rc::new(RefCell::new(Vec::new()));
         let size = Rc::new(StdCell::new((cols, rows)));
+        let cell = Rc::new(StdCell::new(cell));
         terminal
             .register_effects(Collector {
                 queue: Rc::clone(&effects),
                 size: Rc::clone(&size),
+                cell: Rc::clone(&cell),
             })
             .map_err(err)?
             .with_on_pty_write()
@@ -227,6 +297,12 @@ impl Term {
             mouse_encoder: mouse::Encoder::new().map_err(err)?,
             effects,
             size,
+            cell,
+            kitty_iter: PlacementIterator::new().map_err(err)?,
+            image_iter: ImageIterator::new().map_err(err)?,
+            placements: Vec::new(),
+            drawn: Vec::new(),
+            placements_gen: 0,
             cols,
             rows,
             cache: vec![Cell::default(); cols as usize * rows as usize],
@@ -258,18 +334,19 @@ impl Term {
         std::mem::take(&mut *self.effects.borrow_mut())
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16) {
+    pub fn resize(&mut self, cols: u16, rows: u16, cell: CellPx) {
         let cols = cols.max(2);
         let rows = rows.max(1);
-        if cols == self.cols && rows == self.rows {
+        if cols == self.cols && rows == self.rows && cell == self.cell.get() {
             return;
         }
         self.cols = cols;
         self.rows = rows;
         let _ = self
             .terminal
-            .resize(cols, rows, CELL_W as u32, CELL_H as u32);
+            .resize(cols, rows, cell.w as u32, cell.h as u32);
         self.size.set((cols, rows));
+        self.cell.set(cell);
         self.cache = vec![Cell::default(); cols as usize * rows as usize];
         self.force = true;
     }
@@ -361,11 +438,22 @@ impl Term {
         let cursor_changed = cursor != self.cursor;
         self.cursor = cursor;
 
+        // Direct placements can appear or move without touching a cell.
+        let images_gen = snapshot.image_placements_generation().unwrap_or(0);
+        let images_changed = images_gen != self.placements_gen || self.force;
+        if images_changed {
+            self.placements_gen = images_gen;
+        }
+
         if !self.force && matches!(dirty, Dirty::Clean) {
-            if cursor_changed {
+            if images_changed {
+                self.drawn = collect_drawn(&mut self.image_iter, &snapshot);
+                self.collect_placements();
+            }
+            if cursor_changed || images_changed {
                 self.generation += 1;
             }
-            return cursor_changed;
+            return cursor_changed || images_changed;
         }
 
         let full = self.force || matches!(dirty, Dirty::Full);
@@ -398,10 +486,117 @@ impl Term {
             }
             y += 1;
         }
+        self.drawn = collect_drawn(&mut self.image_iter, &snapshot);
         let _ = snapshot.clean();
         self.force = false;
+        self.collect_placements();
         self.generation += 1;
         true
+    }
+
+    /// Re-read where the pane's kitty images are.
+    fn collect_placements(&mut self) {
+        self.placements.clear();
+        let Ok(graphics) = self.terminal.kitty_graphics() else {
+            return;
+        };
+        let Ok(mut it) = self.kitty_iter.update(&graphics) else {
+            return;
+        };
+        while let Some(p) = it.next() {
+            let Ok(image_id) = p.image_id() else { continue };
+            let Some(image) = graphics.image(image_id) else {
+                continue;
+            };
+            let Ok(size) = p.grid_size(&image, &self.terminal) else {
+                continue;
+            };
+            let is_virtual = p.is_virtual().unwrap_or(false);
+            let (col, row) = if is_virtual {
+                (0, 0)
+            } else {
+                match p.viewport_pos(&image, &self.terminal) {
+                    Ok(Some(pos)) => (pos.col, pos.row),
+                    _ => continue, // off screen
+                }
+            };
+            if size.cols == 0 || size.rows == 0 {
+                continue;
+            }
+            self.placements.push(ImagePlacement {
+                image_id,
+                placement_id: p.placement_id().unwrap_or(0),
+                is_virtual,
+                col,
+                row,
+                cols: size.cols,
+                rows: size.rows,
+                below_text: p.z().unwrap_or(0) < 0,
+            });
+        }
+    }
+
+    /// Where images are drawn, as of the last [`Term::refresh`].
+    pub fn drawn_images(&self) -> &[DrawnImage] {
+        &self.drawn
+    }
+
+    /// The pane's image placements as of the last [`Term::refresh`].
+    pub fn placements(&self) -> &[ImagePlacement] {
+        &self.placements
+    }
+
+    /// Whether the pane still holds image `id`.
+    pub fn has_image(&self, id: u32) -> bool {
+        self.terminal
+            .kitty_graphics()
+            .is_ok_and(|g| g.image(id).is_some())
+    }
+
+    /// The pixels of image `id` as RGBA, plus its content generation.
+    pub fn image_pixels(&self, id: u32) -> Option<(ImagePixels, u64)> {
+        let graphics = self.terminal.kitty_graphics().ok()?;
+        let img = graphics.image(id)?;
+        let (width, height) = (img.width().ok()?, img.height().ok()?);
+        let data = img.data().ok()??;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let px = (width * height) as usize;
+        let rgba = match img.format().ok()? {
+            ImageFormat::Rgba => data.to_vec(),
+            ImageFormat::Rgb => data
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .flat_map(|&[r, g, b]| [r, g, b, 255])
+                .collect(),
+            ImageFormat::GrayAlpha => data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|&[g, a]| [g, g, g, a])
+                .collect(),
+            ImageFormat::Gray => data.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+            _ => return None,
+        };
+        if rgba.len() < px * 4 {
+            return None;
+        }
+        Some((
+            ImagePixels {
+                width,
+                height,
+                rgba,
+            },
+            img.generation().unwrap_or(0),
+        ))
+    }
+
+    /// The image generation, to tell whether pixels need sending again.
+    pub fn image_generation(&self, id: u32) -> Option<u64> {
+        let graphics = self.terminal.kitty_graphics().ok()?;
+        graphics.image(id)?.generation().ok()
     }
 
     pub fn cell(&self, x: u16, y: u16) -> &Cell {
@@ -501,11 +696,13 @@ impl Term {
         self.mouse_encoder
             .set_options_from_terminal(&self.terminal)
             .set_any_button_pressed(any_pressed);
+        let cell = self.cell.get();
+        let (cw, ch) = (cell.w as u32, cell.h as u32);
         let _ = self.mouse_encoder.set_size(mouse::EncoderSize {
-            screen_width: self.cols as u32 * CELL_W as u32,
-            screen_height: self.rows as u32 * CELL_H as u32,
-            cell_width: CELL_W as u32,
-            cell_height: CELL_H as u32,
+            screen_width: self.cols as u32 * cw,
+            screen_height: self.rows as u32 * ch,
+            cell_width: cw,
+            cell_height: ch,
             ..Default::default()
         });
         let Ok(mut ev) = mouse::Event::new() else {
@@ -525,8 +722,8 @@ impl Term {
             .set_button(btn)
             .set_mods(vt_mods(mods))
             .set_position(mouse::Position {
-                x: col as f32 * CELL_W as f32 + CELL_W as f32 / 2.0,
-                y: row as f32 * CELL_H as f32 + CELL_H as f32 / 2.0,
+                x: col as f32 * cw as f32 + cw as f32 / 2.0,
+                y: row as f32 * ch as f32 + ch as f32 / 2.0,
             });
         let mut out = Vec::with_capacity(16);
         if self.mouse_encoder.encode_to_vec(&ev, &mut out).is_ok() {
@@ -594,6 +791,38 @@ impl Term {
             .map(str::to_string)
             .collect()
     }
+}
+
+fn collect_drawn(
+    iter: &mut ImageIterator<'static>,
+    snapshot: &libghostty_vt::render::Snapshot<'static, '_>,
+) -> Vec<DrawnImage> {
+    let mut out = Vec::new();
+    let Ok(mut it) = iter.update(snapshot) else {
+        return out;
+    };
+    while let Some(img) = it.next() {
+        if !matches!(img.protocol(), Ok(ImageProtocol::Kitty)) {
+            continue;
+        }
+        let (Ok(image_id), Ok(col), Ok(row), Ok(cols), Ok(rows)) = (
+            img.image_id(),
+            img.viewport_col(),
+            img.viewport_row(),
+            img.grid_cols(),
+            img.grid_rows(),
+        ) else {
+            continue;
+        };
+        out.push(DrawnImage {
+            image_id,
+            col,
+            row,
+            cols,
+            rows,
+        });
+    }
+    out
 }
 
 fn convert_cell(cell: &libghostty_vt::render::CellIteration<'_, '_>, text: &mut String) -> Cell {
@@ -673,12 +902,9 @@ fn convert_cell(cell: &libghostty_vt::render::CellIteration<'_, '_>, text: &mut 
     let content = if len == 0 {
         CompactString::const_new(" ")
     } else if cell.graphemes_utf8(text).is_ok() && !text.is_empty() {
-        // Kitty unicode placeholders cannot be drawn by the outer terminal.
-        if text.starts_with('\u{10EEEE}') {
-            CompactString::const_new(" ")
-        } else {
-            CompactString::new(text.as_str())
-        }
+        // Kitty unicode placeholders are kept: the compositor re-numbers
+        // them for the outer terminal (or blanks them if it has no images).
+        CompactString::new(text.as_str())
     } else {
         CompactString::const_new(" ")
     };
@@ -828,7 +1054,7 @@ mod tests {
 
     #[test]
     fn renders_text_and_keeps_palette_colors() {
-        let mut t = Term::new(20, 3, 100).unwrap();
+        let mut t = Term::new(20, 3, 100, super::super::pty::DEFAULT_CELL, true).unwrap();
         t.write(b"hi \x1b[31mred\x1b[0m \x1b[38;2;1;2;3mrgb");
         assert!(t.refresh());
         assert_eq!(t.cell(0, 0).text, "h");
@@ -840,7 +1066,7 @@ mod tests {
 
     #[test]
     fn wide_chars_get_a_spacer() {
-        let mut t = Term::new(10, 1, 10).unwrap();
+        let mut t = Term::new(10, 1, 10, super::super::pty::DEFAULT_CELL, true).unwrap();
         t.write("日x".as_bytes());
         t.refresh();
         assert_eq!(t.cell(0, 0).width, 2);
@@ -850,7 +1076,7 @@ mod tests {
 
     #[test]
     fn encodes_keys_for_the_program() {
-        let mut t = Term::new(10, 2, 10).unwrap();
+        let mut t = Term::new(10, 2, 10, super::super::pty::DEFAULT_CELL, true).unwrap();
         assert_eq!(
             t.encode_key(&KeyEvent::press(KeyCode::Char('a'), Mods::NONE)),
             b"a"
@@ -879,7 +1105,7 @@ mod tests {
 
     #[test]
     fn answers_device_queries_through_effects() {
-        let mut t = Term::new(10, 2, 10).unwrap();
+        let mut t = Term::new(10, 2, 10, super::super::pty::DEFAULT_CELL, true).unwrap();
         t.write(b"\x1b[c");
         let effects = t.drain_effects();
         assert!(
@@ -891,7 +1117,7 @@ mod tests {
 
     #[test]
     fn screen_text_plain() {
-        let mut t = Term::new(10, 2, 10).unwrap();
+        let mut t = Term::new(10, 2, 10, super::super::pty::DEFAULT_CELL, true).unwrap();
         t.write(b"hello");
         assert!(t.screen_text(ScreenFormat::Plain, 0).contains("hello"));
     }

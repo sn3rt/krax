@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod grid;
+pub mod images;
 pub mod input;
 pub mod layout;
 pub mod pty;

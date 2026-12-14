@@ -336,3 +336,106 @@ fn the_client_stub_is_plain_lua_and_matches_the_verbs() {
         );
     }
 }
+
+/// The bytes a kitty-graphics program writes: a fex/ratatui-image style
+/// virtual placement drawn with placeholder cells (image 77, 4x2 cells), then
+/// a `kitten icat` style direct placement at the cursor (image 88, 3x2).
+fn kitty_images_demo() -> String {
+    let px = "/wAA/wAA/wAA/wAA"; // 2x2 red RGB, base64
+    let ph = '\u{10EEEE}';
+    let (d0, d1) = ('\u{305}', '\u{30D}');
+    let mut s = String::new();
+    s += &format!("\x1b_Ga=T,U=1,f=24,s=2,v=2,i=77,c=4,r=2,q=2;{px}\x1b\\");
+    s += &format!("\x1b[38;5;77m{ph}{d0}{d0}{ph}{ph}{ph}\x1b[0m\r\n");
+    s += &format!("\x1b[38;5;77m{ph}{d1}{d0}{ph}{ph}{ph}\x1b[0m\r\n");
+    s += &format!("\x1b_Ga=T,f=24,s=2,v=2,i=88,c=3,r=2,q=2;{px}\x1b\\\r\n\r\n");
+    s
+}
+
+fn drawn(k: &Krax, server: &str) -> Vec<(i64, i64, i64)> {
+    let r = k.result(server, "images", &[]);
+    let mut v: Vec<(i64, i64, i64)> = r["drawn"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["row"].as_i64().unwrap(),
+                d["col"].as_i64().unwrap(),
+                d["cols"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Images a program shows in a pane reach the client's terminal (here a
+/// second krax, whose libghostty draws them exactly like forn would), clip
+/// under floats and come back when the float hides.
+#[test]
+fn kitty_images_reach_the_outer_terminal_and_hide_under_floats() {
+    let k = Krax::new("images");
+    std::fs::write(k.root.join("img.bin"), kitty_images_demo()).unwrap();
+    assert!(
+        k.run("inner", &["new", "-d", "-s", "work", "--", "/bin/sh"])
+            .status
+            .success()
+    );
+    let attach = format!(
+        "XDG_RUNTIME_DIR={} exec {BIN} -f -L inner attach -t work",
+        k.root.join("rt").display()
+    );
+    assert!(
+        k.run(
+            "outer",
+            &["new", "-d", "-s", "host", "--", "/bin/sh", "-c", &attach]
+        )
+        .status
+        .success()
+    );
+    k.wait_for("client attached", || {
+        k.result("inner", "sessions", &[])[0]["attached"] == json!(1)
+    });
+
+    assert!(
+        k.run("inner", &["send", "clear; cat img.bin\r"])
+            .status
+            .success()
+    );
+    // Rows 0-1: the placeholder image (4 wide); rows 2-3: the direct one (3 wide).
+    let expected = vec![(0, 0, 4), (1, 0, 4), (2, 0, 3), (3, 0, 3)];
+    k.wait_for("images drawn by the outer terminal", || {
+        drawn(&k, "outer") == expected
+    });
+
+    // The pane itself keeps the program's own ids; the outer one gets krax's.
+    let inner = k.result("inner", "images", &[]);
+    let ids: Vec<i64> = inner["placements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["image"].as_i64().unwrap())
+        .collect();
+    assert!(ids.contains(&77) && ids.contains(&88), "{inner}");
+
+    let out = k.run(
+        "inner",
+        &[
+            "float", "-t", "work", "-w", "100", "-H", "100", "--title", "cover", "--", "sh", "-c",
+            "sleep 30",
+        ],
+    );
+    assert!(out.status.success());
+    k.wait_for("images hidden under the float", || {
+        drawn(&k, "outer").is_empty()
+    });
+
+    let floats = k.result("inner", "floats", &[]);
+    let name = floats[0]["name"].as_str().unwrap().to_string();
+    assert_eq!(
+        k.result("inner", "float_hide", &[json!(name)]),
+        json!(false)
+    );
+    k.wait_for("images back", || drawn(&k, "outer") == expected);
+}

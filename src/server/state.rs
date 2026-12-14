@@ -10,8 +10,9 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use super::grid::{CursorState, Grid, Style};
+use super::images::{ClientImages, ImageIds};
 use super::layout::{Node, PaneId, Rect, Sep};
-use super::pty::{Pty, SpawnSpec};
+use super::pty::{CellPx, DEFAULT_CELL, Pty, SpawnSpec};
 use super::term::{Term, TermEffect};
 use crate::config::{Config, FloatCwd, FloatSpec, StatusPosition};
 use crate::proto::ServerMsg;
@@ -187,6 +188,10 @@ pub struct Client {
     pub mouse_buttons: u8,
     /// Status bar tab hit regions from the last frame: `(x0, x1, tab index)`.
     pub tab_hits: Vec<(u16, u16, usize)>,
+    /// The client's terminal shows kitty graphics.
+    pub graphics: bool,
+    /// Images its terminal holds.
+    pub images: ClientImages,
 }
 
 /// Work the Lua host has to do once the state is no longer borrowed.
@@ -219,6 +224,11 @@ pub struct State {
     pub ctx_session: Option<SessionId>,
     pub quit: bool,
     pub had_session: bool,
+    /// Cell size in pixels that panes report to their programs: the most
+    /// recently active client's.
+    pub cell_px: CellPx,
+    /// Server-wide ids for the images programs send.
+    pub image_ids: ImageIds,
 }
 
 impl State {
@@ -240,7 +250,28 @@ impl State {
             ctx_session: None,
             quit: false,
             had_session: false,
+            cell_px: DEFAULT_CELL,
+            image_ids: ImageIds::default(),
         }
+    }
+
+    /// Adopt a client's cell size; every pane is told so programs size
+    /// images (and `CSI 16 t` answers) for the terminal actually showing them.
+    pub fn set_cell_px(&mut self, w: u16, h: u16) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let cell = CellPx { w, h };
+        if cell == self.cell_px {
+            return;
+        }
+        self.cell_px = cell;
+        for p in self.panes.values_mut() {
+            let (cols, rows) = (p.term.cols(), p.term.rows());
+            p.term.resize(cols, rows, cell);
+            p.pty.resize(cols, rows, cell);
+        }
+        self.dirty = true;
     }
 
     pub fn next_id(&mut self) -> u32 {
@@ -364,8 +395,15 @@ impl State {
         ];
         let cwd = cwd.filter(|p| p.is_dir());
         let spec = SpawnSpec { argv, cwd, env };
-        let pty = Pty::spawn(&spec, cols, rows).map_err(|e| format!("spawn failed: {e}"))?;
-        let term = Term::new(cols, rows, self.config.scrollback)?;
+        let pty = Pty::spawn(&spec, cols, rows, self.cell_px)
+            .map_err(|e| format!("spawn failed: {e}"))?;
+        let term = Term::new(
+            cols,
+            rows,
+            self.config.scrollback,
+            self.cell_px,
+            self.config.images,
+        )?;
         let process = spec.argv[0].rsplit('/').next().unwrap_or("").to_string();
         self.panes.insert(
             id,
@@ -385,8 +423,8 @@ impl State {
             let cols = cols.max(2);
             let rows = rows.max(1);
             if p.term.cols() != cols || p.term.rows() != rows {
-                p.term.resize(cols, rows);
-                p.pty.resize(cols, rows);
+                p.term.resize(cols, rows, self.cell_px);
+                p.pty.resize(cols, rows, self.cell_px);
             }
         }
     }

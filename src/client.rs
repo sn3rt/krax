@@ -142,6 +142,8 @@ pub fn unwrap_reply(v: Value) -> anyhow::Result<Vec<Value>> {
 // ------------------------------------------------------------------ attach
 
 static RESTORED: AtomicBool = AtomicBool::new(false);
+/// The outer terminal shows kitty graphics (images are freed on exit).
+static GRAPHICS: AtomicBool = AtomicBool::new(false);
 static KITTY_PUSHED: AtomicBool = AtomicBool::new(false);
 static MOUSE_ON: Mutex<bool> = Mutex::new(false);
 
@@ -187,6 +189,10 @@ pub fn restore_terminal() {
         return;
     }
     let mut out = io::stdout();
+    if GRAPHICS.load(Ordering::SeqCst) {
+        // Images live on the alternate screen; free them before leaving it.
+        let _ = out.write_all(crate::server::images::DELETE_ALL);
+    }
     if KITTY_PUSHED.load(Ordering::SeqCst) {
         let _ = crossterm::execute!(out, event::PopKeyboardEnhancementFlags);
     }
@@ -203,11 +209,101 @@ pub fn restore_terminal() {
     let _ = out.flush();
 }
 
+/// What the outer terminal can do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TermCaps {
+    /// It answered the kitty graphics query.
+    pub graphics: bool,
+    /// Cell size in pixels, `(0, 0)` when it would not say.
+    pub cell: (u16, u16),
+}
+
+fn cell_px_from_ioctl() -> Option<(u16, u16)> {
+    let ws = terminal::window_size().ok()?;
+    (ws.width > 0 && ws.height > 0 && ws.columns > 0 && ws.rows > 0)
+        .then(|| (ws.width / ws.columns, ws.height / ws.rows))
+}
+
+/// Ask the terminal, in raw mode, whether it shows kitty graphics and how
+/// big its cells are. Every terminal answers the trailing device-attributes
+/// query, so its reply ends the wait early; silence ends it after 500ms.
+fn probe_terminal() -> TermCaps {
+    let mut caps = TermCaps {
+        graphics: false,
+        cell: cell_px_from_ioctl().unwrap_or((0, 0)),
+    };
+    if terminal::enable_raw_mode().is_err() {
+        return caps;
+    }
+    let mut out = io::stdout();
+    let _ = out.write_all(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[c");
+    let _ = out.flush();
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let mut buf = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let mut pfd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut pfd, 1, left.as_millis() as i32) } <= 0 {
+            break;
+        }
+        let mut chunk = [0u8; 1024];
+        let n = unsafe { libc::read(0, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n <= 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n as usize]);
+        if parse_probe(&buf, &mut caps) {
+            break;
+        }
+    }
+    let _ = terminal::disable_raw_mode();
+    caps
+}
+
+/// Read probe replies into `caps`; true once the device-attributes reply
+/// (the last one) has arrived.
+fn parse_probe(buf: &[u8], caps: &mut TermCaps) -> bool {
+    let s = String::from_utf8_lossy(buf);
+    if s.contains("\x1b_Gi=31;OK") {
+        caps.graphics = true;
+    }
+    // CSI 6 ; height ; width t
+    if let Some(i) = s.find("\x1b[6;") {
+        let rest = &s[i + 4..];
+        if let Some(end) = rest.find('t') {
+            let mut it = rest[..end].split(';').map(|v| v.parse::<u16>().ok());
+            if let (Some(Some(h)), Some(Some(w))) = (it.next(), it.next())
+                && w > 0
+                && h > 0
+            {
+                caps.cell = (w, h);
+            }
+        }
+    }
+    // CSI ? digits/semicolons c
+    s.match_indices("\x1b[?").any(|(i, _)| {
+        let rest = &s.as_bytes()[i + 3..];
+        let n = rest
+            .iter()
+            .take_while(|b| b.is_ascii_digit() || **b == b';')
+            .count();
+        n > 0 && rest.get(n) == Some(&b'c')
+    })
+}
+
 /// Attach to (or create) a session and run until detached. Returns the exit code.
 pub fn attach(server: &str, target: AttachTarget, spawn: &SpawnOpts) -> anyhow::Result<i32> {
     if !io::IsTerminal::is_terminal(&io::stdin()) || !io::IsTerminal::is_terminal(&io::stdout()) {
         bail!("krax needs a terminal to attach (stdin and stdout must be a tty)");
     }
+    let caps = probe_terminal();
     let mut stream = connect(server, Some(spawn))?;
     let (cols, rows) = terminal::size().unwrap_or((80, 24));
     let hello = Hello {
@@ -215,7 +311,11 @@ pub fn attach(server: &str, target: AttachTarget, spawn: &SpawnOpts) -> anyhow::
         target,
         cols,
         rows,
+        cell_w: caps.cell.0,
+        cell_h: caps.cell.1,
+        graphics: caps.graphics,
     };
+    GRAPHICS.store(caps.graphics, Ordering::SeqCst);
     proto::write_frame(
         &mut stream,
         &serde_json::to_vec(&json!({ "attach": hello }))?,
@@ -318,7 +418,15 @@ fn translate(ev: Event) -> Option<ClientMsg> {
             ClientMsg::Key(KeyEvent { code, mods, kind })
         }
         Event::Paste(text) => ClientMsg::Paste(text),
-        Event::Resize(cols, rows) => ClientMsg::Resize { cols, rows },
+        Event::Resize(cols, rows) => {
+            let (cell_w, cell_h) = cell_px_from_ioctl().unwrap_or((0, 0));
+            ClientMsg::Resize {
+                cols,
+                rows,
+                cell_w,
+                cell_h,
+            }
+        }
         Event::FocusGained => ClientMsg::Focus(true),
         Event::FocusLost => ClientMsg::Focus(false),
         Event::Mouse(m) => {
@@ -363,4 +471,27 @@ fn convert_mods(m: KeyModifiers) -> Mods {
         out.insert(Mods::SUPER);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_replies_are_parsed_in_any_split() {
+        let reply = b"\x1b_Gi=31;OK\x1b\\\x1b[6;18;9t\x1b[?62;22;52c";
+        let mut caps = TermCaps::default();
+        assert!(!parse_probe(&reply[..20], &mut caps));
+        assert!(parse_probe(reply, &mut caps));
+        assert_eq!(
+            caps,
+            TermCaps {
+                graphics: true,
+                cell: (9, 18)
+            }
+        );
+        let mut plain = TermCaps::default();
+        assert!(parse_probe(b"\x1b[?1;2c", &mut plain));
+        assert!(!plain.graphics);
+    }
 }

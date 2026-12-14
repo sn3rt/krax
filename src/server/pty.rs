@@ -6,8 +6,16 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 
 /// Pixel size we report for one cell (size reports, mouse encoding).
-pub const CELL_W: u16 = 8;
-pub const CELL_H: u16 = 16;
+/// Cell size in pixels until a client tells us the real one.
+pub const DEFAULT_CELL: CellPx = CellPx { w: 8, h: 16 };
+
+/// The size of one terminal cell in pixels (what `CSI 16 t` and the
+/// `TIOCGWINSZ` pixel fields report, and what image sizes are measured in).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CellPx {
+    pub w: u16,
+    pub h: u16,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct SpawnSpec {
@@ -23,13 +31,13 @@ pub struct Pty {
 }
 
 impl Pty {
-    pub fn spawn(spec: &SpawnSpec, cols: u16, rows: u16) -> io::Result<Self> {
+    pub fn spawn(spec: &SpawnSpec, cols: u16, rows: u16, cell: CellPx) -> io::Result<Self> {
         if spec.argv.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty command"));
         }
         let mut master_fd: RawFd = -1;
         let mut slave_fd: RawFd = -1;
-        let ws = winsize(cols, rows);
+        let ws = winsize(cols, rows, cell);
 
         // SAFETY: valid pointers to stack locals; openpty allocates the pair.
         let rc = unsafe {
@@ -144,8 +152,8 @@ impl Pty {
         self.child_pid
     }
 
-    pub fn resize(&self, cols: u16, rows: u16) {
-        let ws = winsize(cols, rows);
+    pub fn resize(&self, cols: u16, rows: u16, cell: CellPx) {
+        let ws = winsize(cols, rows, cell);
         unsafe {
             libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws);
         }
@@ -247,12 +255,12 @@ impl Drop for Pty {
     }
 }
 
-fn winsize(cols: u16, rows: u16) -> libc::winsize {
+fn winsize(cols: u16, rows: u16, cell: CellPx) -> libc::winsize {
     libc::winsize {
         ws_row: rows.max(1),
         ws_col: cols.max(1),
-        ws_xpixel: cols.saturating_mul(CELL_W),
-        ws_ypixel: rows.saturating_mul(CELL_H),
+        ws_xpixel: cols.saturating_mul(cell.w),
+        ws_ypixel: rows.saturating_mul(cell.h),
     }
 }
 
@@ -329,7 +337,7 @@ mod tests {
             cwd: None,
             env: vec![("KRAX_T".into(), "krax".into())],
         };
-        let pty = Pty::spawn(&spec, 80, 24).unwrap();
+        let pty = Pty::spawn(&spec, 80, 24, DEFAULT_CELL).unwrap();
         let mut out = Vec::new();
         let mut buf = [0u8; 256];
         let deadline = Instant::now() + Duration::from_secs(3);

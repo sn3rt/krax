@@ -238,6 +238,9 @@ pub struct Config {
     pub term: String,
     pub scrollback: usize,
     pub mouse: bool,
+    /// Accept kitty-graphics images from programs and show them (in
+    /// terminals that support kitty graphics).
+    pub images: bool,
     pub border: BorderConfig,
     pub status: StatusConfig,
     pub keys: HashMap<Chord, Binding>,
@@ -251,6 +254,7 @@ impl Default for Config {
             term: "xterm-256color".into(),
             scrollback: 10_000,
             mouse: true,
+            images: true,
             border: BorderConfig::default(),
             status: StatusConfig::default(),
             keys: default_keys(),

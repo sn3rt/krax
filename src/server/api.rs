@@ -21,6 +21,7 @@ pub const REMOTE_VERBS: &[&str] = &[
     "pane",
     "floats",
     "screen_text",
+    "images",
     "cwd",
     "focus",
     "float_show",
@@ -135,6 +136,39 @@ impl State {
                 let pid = self.resolve_pane(pane_sel)?;
                 let p = self.panes.get(&pid).ok_or("no such pane")?;
                 vec![json!(p.term.screen_text(format, SCREEN_TEXT_MAX))]
+            }
+            "images" => {
+                let pid = self.resolve_pane(arg(0))?;
+                let p = self.panes.get(&pid).ok_or("no such pane")?;
+                let list: Vec<Value> = p
+                    .term
+                    .placements()
+                    .iter()
+                    .map(|pl| {
+                        let size = p
+                            .term
+                            .image_pixels(pl.image_id)
+                            .map(|(px, _)| (px.width, px.height));
+                        json!({
+                            "image": pl.image_id,
+                            "placement": pl.placement_id,
+                            "virtual": pl.is_virtual,
+                            "col": pl.col,
+                            "row": pl.row,
+                            "cols": pl.cols,
+                            "rows": pl.rows,
+                            "width": size.map(|s| s.0),
+                            "height": size.map(|s| s.1),
+                        })
+                    })
+                    .collect();
+                let drawn: Vec<Value> = p
+                    .term
+                    .drawn_images()
+                    .iter()
+                    .map(|d| json!({ "image": d.image_id, "col": d.col, "row": d.row, "cols": d.cols, "rows": d.rows }))
+                    .collect();
+                vec![json!({ "placements": list, "drawn": drawn })]
             }
             "cwd" => {
                 let pid = self.resolve_pane(arg(0))?;

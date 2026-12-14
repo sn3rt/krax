@@ -320,6 +320,7 @@ local VERBS = {
   "pane",
   "floats",
   "screen_text",
+  "images",
   "cwd",
   "focus",
   "float_show",

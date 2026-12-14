@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::keys::{KeyEvent, Mods};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Upper bound for any single frame (attach output frames can be a full redraw).
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -107,6 +107,14 @@ pub struct Hello {
     pub target: AttachTarget,
     pub cols: u16,
     pub rows: u16,
+    /// Cell size in pixels, when the terminal reports one (0 = unknown).
+    #[serde(default)]
+    pub cell_w: u16,
+    #[serde(default)]
+    pub cell_h: u16,
+    /// The terminal answered the kitty graphics query.
+    #[serde(default)]
+    pub graphics: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,7 +151,13 @@ pub enum ClientMsg {
     Key(KeyEvent),
     Paste(String),
     Mouse(MouseEvent),
-    Resize { cols: u16, rows: u16 },
+    /// New size; `cell_w`/`cell_h` are 0 when the terminal does not report pixels.
+    Resize {
+        cols: u16,
+        rows: u16,
+        cell_w: u16,
+        cell_h: u16,
+    },
     Focus(bool),
 }
 

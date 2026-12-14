@@ -38,6 +38,7 @@ const KNOWN_KEYS: &[&str] = &[
     "term",
     "scrollback",
     "mouse",
+    "images",
     "border",
     "status",
     "keys",
@@ -425,6 +426,9 @@ fn read_config(lua: &Lua, warnings: &mut Vec<String>) -> Result<Config, String> 
     }
     if let Some(m) = krax.get::<Option<bool>>("mouse").map_err(lua_err)? {
         cfg.mouse = m;
+    }
+    if let Some(i) = krax.get::<Option<bool>>("images").map_err(lua_err)? {
+        cfg.images = i;
     }
 
     if let Some(border) = krax.get::<Option<Table>>("border").map_err(lua_err)? {

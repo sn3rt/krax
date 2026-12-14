@@ -29,12 +29,18 @@ impl State {
             ClientMsg::Key(ev) => self.handle_key(cid, ev),
             ClientMsg::Paste(text) => self.handle_paste(cid, &text),
             ClientMsg::Mouse(ev) => self.handle_mouse(cid, ev),
-            ClientMsg::Resize { cols, rows } => {
+            ClientMsg::Resize {
+                cols,
+                rows,
+                cell_w,
+                cell_h,
+            } => {
                 if let Some(c) = self.clients.get_mut(&cid) {
                     c.cols = cols.max(10);
                     c.rows = rows.max(3);
                     c.prev = None;
                 }
+                self.set_cell_px(cell_w, cell_h);
                 self.resize_session(sid);
             }
             ClientMsg::Focus(focused) => {

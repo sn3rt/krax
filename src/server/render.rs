@@ -2,6 +2,9 @@
 //! bar and modal overlays — then diffing against what the client shows.
 
 use std::collections::HashSet;
+
+use super::images::{self, ImageIds, ImageUse};
+use super::layout::PaneId;
 use std::time::Duration;
 
 use compact_str::CompactString;
@@ -30,6 +33,8 @@ impl State {
                 crate::proto::PROTOCOL_VERSION
             ));
         }
+        // Before any session is made, so its first pane already knows.
+        self.set_cell_px(hello.cell_w, hello.cell_h);
         let sid = match hello.target {
             AttachTarget::Existing(name) => self
                 .find_session(&name)
@@ -79,6 +84,8 @@ impl State {
                 mouse_pane: None,
                 mouse_buttons: 0,
                 tab_hits: Vec::new(),
+                graphics: hello.graphics,
+                images: Default::default(),
             },
         );
         let name = match self.session_mut(sid) {
@@ -133,6 +140,43 @@ impl State {
         for p in self.panes.values_mut() {
             p.term.refresh();
         }
+        self.gc_images();
+    }
+
+    /// Panes a client of session `sid` can see: the active tab's tiles and
+    /// the visible floats.
+    pub fn visible_panes(&self, sid: SessionId) -> Vec<PaneId> {
+        let Some(s) = self.session(sid) else {
+            return Vec::new();
+        };
+        let (rects, _) = tab_rects(s.tab(), s.area(), true);
+        let mut out: Vec<PaneId> = rects.into_iter().map(|(p, _)| p).collect();
+        out.extend(s.floats.iter().filter(|f| f.visible).map(|f| f.pane));
+        out
+    }
+
+    /// Drop server-wide image ids whose image is gone and no client holds.
+    fn gc_images(&mut self) {
+        let held: HashSet<u32> = self
+            .clients
+            .values()
+            .flat_map(|c| c.images.sent.keys().copied())
+            .collect();
+        let dead: Vec<u32> = self
+            .image_ids
+            .all()
+            .filter(|(id, (pane, image))| {
+                !held.contains(id)
+                    && !self
+                        .panes
+                        .get(pane)
+                        .is_some_and(|p| p.term.has_image(*image))
+            })
+            .map(|(id, _)| id)
+            .collect();
+        for id in dead {
+            self.image_ids.forget(id);
+        }
     }
 
     /// Build the next frame for a client and return the bytes to send.
@@ -145,6 +189,20 @@ impl State {
         {
             c.message = None;
         }
+        // Give every image this frame can show a server-wide id up front, so
+        // composing only has to read them.
+        let graphics = self.clients.get(&cid)?.graphics;
+        if graphics {
+            let sid = self.clients.get(&cid)?.session;
+            for pid in self.visible_panes(sid) {
+                if let Some(p) = self.panes.get(&pid) {
+                    for pl in p.term.placements() {
+                        self.image_ids.get_or_assign(pid, pl.image_id);
+                    }
+                }
+            }
+        }
+        let mut uses: HashSet<ImageUse> = HashSet::new();
         let c = self.clients.get(&cid)?;
         let s = self.session(c.session)?;
         let area_y = self.area_y();
@@ -180,7 +238,8 @@ impl State {
 
         for (pid, r) in &rects {
             if let Some(p) = self.panes.get(pid) {
-                blit(&mut grid, &p.term, *r, area_y);
+                let img = graphics.then_some((&self.image_ids, *pid));
+                blit(&mut grid, &p.term, *r, area_y, img, &mut uses);
             }
         }
         let border = &self.config.border;
@@ -221,7 +280,8 @@ impl State {
                 r.h.saturating_sub(2),
             );
             if let Some(p) = self.panes.get(&f.pane) {
-                blit(&mut grid, &p.term, inner, area_y);
+                let img = graphics.then_some((&self.image_ids, f.pane));
+                blit(&mut grid, &p.term, inner, area_y, img, &mut uses);
             }
             if focused {
                 float_inner = Some(inner);
@@ -382,6 +442,9 @@ impl State {
                 format!("\x1b]2;{}\x07", title.replace(['\x07', '\x1b'], "")).as_bytes(),
             );
             c.title = title;
+        }
+        if graphics {
+            sync_images(c, &uses, &self.panes, &self.image_ids, &mut out);
         }
         super::grid::diff(c.prev.as_ref(), &grid, cursor, c.prev_cursor, &mut out);
         c.prev = Some(grid);
@@ -561,17 +624,47 @@ impl State {
 }
 
 /// Copy a pane's cached cells into `r` (shifted down by `dy`).
-fn blit(grid: &mut Grid, term: &super::term::Term, r: Rect, dy: u16) {
+/// Where a pane's images go: the server-wide ids and the pane they belong
+/// to. `None` when the client's terminal shows no images.
+type ImageCtx<'a> = Option<(&'a ImageIds, PaneId)>;
+
+/// The placeholder cell to the left, for kitty's inference rules.
+#[derive(Clone, Copy)]
+struct LeftPlaceholder {
+    fg: u32,
+    ul: u32,
+    row: u32,
+    col: u32,
+    msb: u32,
+}
+
+fn blit(
+    grid: &mut Grid,
+    term: &super::term::Term,
+    r: Rect,
+    dy: u16,
+    img: ImageCtx<'_>,
+    uses: &mut HashSet<ImageUse>,
+) {
     let w = r.w.min(term.cols());
     let h = r.h.min(term.rows());
     for y in 0..h {
+        let mut left: Option<LeftPlaceholder> = None;
         let mut x = 0;
         while x < w {
             let cell = term.cell(x, y);
             if cell.width == 0 {
                 x += 1;
+                left = None;
                 continue;
             }
+            if let Some(ph) = images::parse_placeholder(&cell.text) {
+                let out = placeholder_cell(cell, ph, &mut left, term, img, uses);
+                grid.set(r.x + x, r.y + dy + y, out);
+                x += 1;
+                continue;
+            }
+            left = None;
             if cell.width == 2 && x + 1 >= w {
                 grid.set(r.x + x, r.y + dy + y, Cell::blank(cell.style));
             } else {
@@ -579,6 +672,203 @@ fn blit(grid: &mut Grid, term: &super::term::Term, r: Rect, dy: u16) {
             }
             x += cell.width.max(1) as u16;
         }
+    }
+    if let Some((ids, pane)) = img {
+        draw_direct_placements(grid, term, r, dy, w, h, ids, pane, uses);
+    }
+}
+
+/// Re-number a program's placeholder cell for the outer terminal, with
+/// explicit diacritics (its neighbours in the frame may be something else).
+fn placeholder_cell(
+    cell: &Cell,
+    ph: images::Placeholder,
+    left: &mut Option<LeftPlaceholder>,
+    term: &super::term::Term,
+    img: ImageCtx<'_>,
+    uses: &mut HashSet<ImageUse>,
+) -> Cell {
+    let fg = images::color_id(cell.style.fg);
+    let ul = images::color_id(cell.style.ul);
+    let l = left.filter(|l| l.fg == fg && l.ul == ul);
+    let row = ph.row.or(l.map(|l| l.row)).unwrap_or(0);
+    let col = ph
+        .col
+        .or(l.filter(|l| l.row == row).map(|l| l.col + 1))
+        .unwrap_or(0);
+    let msb = ph
+        .msb
+        .or(l
+            .filter(|l| l.row == row && l.col + 1 == col)
+            .map(|l| l.msb))
+        .unwrap_or(0);
+    *left = Some(LeftPlaceholder {
+        fg,
+        ul,
+        row,
+        col,
+        msb,
+    });
+    let blank = Cell::blank(Style {
+        bg: cell.style.bg,
+        ..Style::default()
+    });
+    let Some((ids, pane)) = img else {
+        return blank;
+    };
+    let image = (msb & 0xFF) << 24 | fg;
+    let Some(id) = ids.get(pane, image) else {
+        return blank;
+    };
+    let Some(text) = images::placeholder_text(row, col) else {
+        return blank;
+    };
+    let mut placement = None;
+    for pl in term.placements() {
+        if pl.is_virtual && pl.image_id == image {
+            let outer = images::outer_placement_id(pl.placement_id, true);
+            if ul == 0 || ul == outer {
+                placement = Some((outer, pl.cols, pl.rows));
+                if ul == outer {
+                    break;
+                }
+            }
+        }
+    }
+    let Some((placement, cols, rows)) = placement else {
+        return blank;
+    };
+    uses.insert(ImageUse {
+        pane,
+        image,
+        id,
+        placement,
+        cols,
+        rows,
+    });
+    Cell {
+        text,
+        width: 1,
+        style: Style {
+            fg: images::id_color(id),
+            bg: Color::Default,
+            ul: images::id_color(placement),
+            attrs: 0,
+        },
+    }
+}
+
+/// Images placed at a position (not with placeholders) become placeholder
+/// cells over the pane's own cells; below-text images only fill blank cells.
+#[allow(clippy::too_many_arguments)]
+fn draw_direct_placements(
+    grid: &mut Grid,
+    term: &super::term::Term,
+    r: Rect,
+    dy: u16,
+    w: u16,
+    h: u16,
+    ids: &ImageIds,
+    pane: PaneId,
+    uses: &mut HashSet<ImageUse>,
+) {
+    for pl in term.placements().iter().filter(|p| !p.is_virtual) {
+        let Some(id) = ids.get(pane, pl.image_id) else {
+            continue;
+        };
+        let placement = images::outer_placement_id(pl.placement_id, false);
+        let style = Style {
+            fg: images::id_color(id),
+            bg: Color::Default,
+            ul: images::id_color(placement),
+            attrs: 0,
+        };
+        let mut used = false;
+        for i in 0..pl.rows {
+            let y = pl.row + i as i32;
+            if y < 0 || y >= h as i32 {
+                continue;
+            }
+            for j in 0..pl.cols {
+                let x = pl.col + j as i32;
+                if x < 0 || x >= w as i32 {
+                    continue;
+                }
+                let under = term.cell(x as u16, y as u16);
+                if pl.below_text && under.text.trim() != "" {
+                    continue;
+                }
+                let Some(text) = images::placeholder_text(i, j) else {
+                    continue;
+                };
+                grid.set(
+                    r.x + x as u16,
+                    r.y + dy + y as u16,
+                    Cell {
+                        text,
+                        width: 1,
+                        style,
+                    },
+                );
+                used = true;
+            }
+        }
+        if used {
+            uses.insert(ImageUse {
+                pane,
+                image: pl.image_id,
+                id,
+                placement,
+                cols: pl.cols,
+                rows: pl.rows,
+            });
+        }
+    }
+}
+
+/// Bring the client's terminal up to date with the images this frame shows:
+/// send new or changed pixels, create placements, free what is gone.
+fn sync_images(
+    c: &mut Client,
+    uses: &HashSet<ImageUse>,
+    panes: &std::collections::HashMap<PaneId, super::state::Pane>,
+    ids: &ImageIds,
+    out: &mut Vec<u8>,
+) {
+    for u in uses {
+        let Some(pane) = panes.get(&u.pane) else {
+            continue;
+        };
+        let generation = pane.term.image_generation(u.image).unwrap_or(0);
+        if c.images.sent.get(&u.id) != Some(&generation) {
+            let Some((px, generation)) = pane.term.image_pixels(u.image) else {
+                continue;
+            };
+            images::transmit(u.id, &px, out);
+            c.images.sent.insert(u.id, generation);
+            // A replaced image loses its placements.
+            c.images.placed.retain(|p| p.0 != u.id);
+        }
+        if c.images.placed.insert((u.id, u.placement, u.cols, u.rows)) {
+            images::place(u.id, u.placement, u.cols, u.rows, out);
+        }
+    }
+    let shown: HashSet<u32> = uses.iter().map(|u| u.id).collect();
+    let alive = |id: u32| {
+        ids.source(id)
+            .and_then(|(p, image)| panes.get(&p).map(|pane| pane.term.has_image(image)))
+            .unwrap_or(false)
+    };
+    let over_cap = c.images.over_cap();
+    let stale: Vec<u32> = c
+        .images
+        .sent
+        .keys()
+        .copied()
+        .filter(|id| !shown.contains(id) && (over_cap || !alive(*id)))
+        .collect();
+    for id in stale {
+        c.images.forget(id, out);
     }
 }
 

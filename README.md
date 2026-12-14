@@ -2,7 +2,7 @@
 
 A terminal multiplexer driven by Alt chords: sessions you can detach from and
 reattach to, tabs, splits, and floating popups you can show and hide while
-the program inside keeps running (yazi, claude, lazygit, a scratch shell).
+the program inside keeps running (fex, claude, lazygit, a scratch shell).
 
 One server per `-L` name owns every session, PTY and screen (parsed with
 libghostty-vt). Clients are thin: they forward keys and draw what the server
@@ -64,8 +64,8 @@ local krax = require("krax")
 krax.scrollback = 20000
 krax.border = { active = "#7aa2f7", inactive = "#414868" }
 
-krax.floats.yazi = { command = "yazi", cwd = "pane", per_cwd = true, width = 90, height = 85 }
-krax.keys["alt+y"] = krax.action.float.toggle("yazi")
+krax.floats.fex = { command = "fex", cwd = "pane", per_cwd = true, width = 90, height = 85 }
+krax.keys["alt+y"] = krax.action.float.toggle("fex")
 krax.keys["alt+q"] = false                       -- unbind a default
 krax.keys["alt+p"] = function(ctx) ctx.notify(ctx.pane().cwd) end
 
@@ -86,6 +86,30 @@ krax.on.pane_exit(function(ev) end)              -- attach, detach, session_crea
   - `pack/*/start/*` and `after/` work as in neovim.
   - `--no-plugins` turns them all off.
 
+## Images
+
+Programs that use the kitty graphics protocol show images in panes. That
+covers fex and other ratatui-image programs, `kitten icat`, and image viewers.
+Your terminal has to support kitty graphics with unicode placeholders, as
+forn, kitty and ghostty do.
+
+- krax keeps each pane's images. It re-sends the visible ones to every
+  attached terminal and draws them as placeholder cells.
+- Because they are cells, images clip to their pane, hide under floats,
+  scroll with the text and survive detaching and reattaching.
+- Programs are told the real cell size of your terminal, through `CSI 16 t`
+  and the pty's pixel size, so they size images correctly.
+- On a terminal without kitty graphics the image cells stay blank.
+- `krax.images = false` refuses images entirely, so programs fall back to
+  text previews.
+- `krax api images` lists a pane's placements and where they are drawn.
+
+## buff
+
+[buff](../buff) works inside krax through its `hooks/krax.lua` hook, which
+reads the pane's own screen. Load it before the forn hook, so a pane inside
+krax inside forn clears the pane rather than the whole window.
+
 ## Talking to krax from other programs
 
 The socket is `$XDG_RUNTIME_DIR/krax/<name>.sock`, or `$KRAX_SOCKET` inside a pane.
@@ -100,5 +124,5 @@ krax api screen_text '{"format":"vt"}'
 krax lua-api > krax.lua   # plain-Lua client for other tools (connect / fetch / verbs)
 ```
 
-- **Exposed verbs:** `sessions session tabs panes pane floats screen_text cwd focus float_show float_hide float_toggle select_tab rename notify act verbs client`. They are the same functions the config uses as `krax.live`.
+- **Exposed verbs:** `sessions session tabs panes pane floats screen_text images cwd focus float_show float_hide float_toggle select_tab rename notify act verbs client`. They are the same functions the config uses as `krax.live`.
 - **CLI-only verbs** (`new_session kill_session float_open send kill_server`) give the same power as a shell running as your user. Only same-uid peers are accepted.

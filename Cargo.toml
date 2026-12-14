@@ -11,7 +11,8 @@ clap = { version = "4", features = ["derive"] }
 compact_str = "0.9"
 crossterm = "0.29"
 libc = "0.2"
-libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "0d92d01ea5da465961d82f33a3eacbdb40b38a56" }
+libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "0d92d01ea5da465961d82f33a3eacbdb40b38a56", features = ["kitty-graphics", "png"] }
+miniz_oxide = "0.8"
 mlua = { version = "0.12", features = ["lua54", "vendored", "serialize"] }
 postcard = { version = "1", features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
