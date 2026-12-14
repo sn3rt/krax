@@ -1,0 +1,387 @@
+//! What the Lua config resolves to, and the defaults used for anything it
+//! does not mention.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::keys::Chord;
+use crate::server::grid::{Color, Style};
+use crate::server::layout::Dir;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitKind {
+    Right,
+    Down,
+    Auto,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    Focus(Dir),
+    Resize(Dir, u16),
+    Split(SplitKind),
+    ClosePane,
+    Zoom,
+    Equalize,
+    TabNew,
+    TabNext,
+    TabPrev,
+    TabLast,
+    TabSelect(usize),
+    TabRename,
+    TabClose,
+    FloatToggle(String),
+    FloatShow(String),
+    FloatHide(String),
+    FloatHideAll,
+    SessionPicker,
+    SessionNext,
+    SessionPrev,
+    SessionNew,
+    SessionRename,
+    Detach,
+    Lock,
+    Scroll,
+    Reload,
+    Send(String),
+}
+
+impl Action {
+    /// The action's name as written in `krax.action.*` tables.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Action::Focus(_) => "focus",
+            Action::Resize(..) => "resize",
+            Action::Split(_) => "split",
+            Action::ClosePane => "close",
+            Action::Zoom => "zoom",
+            Action::Equalize => "equalize",
+            Action::TabNew => "tab.new",
+            Action::TabNext => "tab.next",
+            Action::TabPrev => "tab.prev",
+            Action::TabLast => "tab.last",
+            Action::TabSelect(_) => "tab.select",
+            Action::TabRename => "tab.rename",
+            Action::TabClose => "tab.close",
+            Action::FloatToggle(_) => "float.toggle",
+            Action::FloatShow(_) => "float.show",
+            Action::FloatHide(_) => "float.hide",
+            Action::FloatHideAll => "float.hide_all",
+            Action::SessionPicker => "session.picker",
+            Action::SessionNext => "session.next",
+            Action::SessionPrev => "session.prev",
+            Action::SessionNew => "session.new",
+            Action::SessionRename => "session.rename",
+            Action::Detach => "detach",
+            Action::Lock => "lock",
+            Action::Scroll => "scroll",
+            Action::Reload => "reload",
+            Action::Send(_) => "send",
+        }
+    }
+
+    /// Build from a name plus the string/number arguments carried in the
+    /// action table (`dir`, `amount`, `name`, `index`, `text`).
+    pub fn from_parts(name: &str, arg: Option<&str>, num: Option<i64>) -> Result<Action, String> {
+        let dir = || -> Result<Dir, String> {
+            let d = arg.ok_or_else(|| format!("{name} needs a direction"))?;
+            Dir::parse(d).ok_or_else(|| format!("{name}: unknown direction '{d}'"))
+        };
+        let named = || -> Result<String, String> {
+            arg.map(str::to_string)
+                .ok_or_else(|| format!("{name} needs a float name"))
+        };
+        Ok(match name {
+            "focus" => Action::Focus(dir()?),
+            "resize" => Action::Resize(dir()?, num.unwrap_or(2).clamp(1, 500) as u16),
+            "split" => Action::Split(match arg.unwrap_or("auto") {
+                "right" | "h" | "horizontal" => SplitKind::Right,
+                "down" | "v" | "vertical" => SplitKind::Down,
+                "auto" => SplitKind::Auto,
+                other => return Err(format!("split: unknown direction '{other}'")),
+            }),
+            "close" => Action::ClosePane,
+            "zoom" => Action::Zoom,
+            "equalize" => Action::Equalize,
+            "tab.new" => Action::TabNew,
+            "tab.next" => Action::TabNext,
+            "tab.prev" => Action::TabPrev,
+            "tab.last" => Action::TabLast,
+            "tab.select" => {
+                Action::TabSelect(num.ok_or("tab.select needs an index")?.max(1) as usize)
+            }
+            "tab.rename" => Action::TabRename,
+            "tab.close" => Action::TabClose,
+            "float.toggle" => Action::FloatToggle(named()?),
+            "float.show" => Action::FloatShow(named()?),
+            "float.hide" => Action::FloatHide(named()?),
+            "float.hide_all" => Action::FloatHideAll,
+            "session.picker" => Action::SessionPicker,
+            "session.next" => Action::SessionNext,
+            "session.prev" => Action::SessionPrev,
+            "session.new" => Action::SessionNew,
+            "session.rename" => Action::SessionRename,
+            "detach" => Action::Detach,
+            "lock" => Action::Lock,
+            "scroll" => Action::Scroll,
+            "reload" => Action::Reload,
+            "send" => Action::Send(arg.ok_or("send needs text")?.to_string()),
+            other => return Err(format!("unknown action '{other}'")),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Binding {
+    Action(Action),
+    /// Index into the Lua host's callback list.
+    Lua(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FloatCwd {
+    /// The focused pane's working directory.
+    Pane,
+    /// The session's root directory.
+    Session,
+    Path(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FloatSpec {
+    /// `None` runs the default shell.
+    pub command: Option<Vec<String>>,
+    pub cwd: FloatCwd,
+    /// Size in percent of the session area.
+    pub width: u16,
+    pub height: u16,
+    /// Position in percent (0 = left/top, 100 = right/bottom); centered when unset.
+    pub x: Option<u16>,
+    pub y: Option<u16>,
+    pub title: Option<String>,
+    /// One instance per working directory instead of one per session.
+    pub per_cwd: bool,
+    pub close_on_exit: bool,
+}
+
+impl Default for FloatSpec {
+    fn default() -> Self {
+        FloatSpec {
+            command: None,
+            cwd: FloatCwd::Pane,
+            width: 80,
+            height: 80,
+            x: None,
+            y: None,
+            title: None,
+            per_cwd: false,
+            close_on_exit: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusPosition {
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Debug)]
+pub struct StatusConfig {
+    pub enabled: bool,
+    pub position: StatusPosition,
+    pub style: Style,
+    pub session_style: Style,
+    pub tab_style: Style,
+    pub active_tab_style: Style,
+    pub mode_style: Style,
+    /// Whether `krax.status.left` / `right` render functions are set.
+    pub has_left: bool,
+    pub has_right: bool,
+    pub interval_ms: u64,
+}
+
+impl Default for StatusConfig {
+    fn default() -> Self {
+        StatusConfig {
+            enabled: true,
+            position: StatusPosition::Bottom,
+            style: Style::fg(Color::Idx(7)).with_bg(Color::Default),
+            session_style: Style::fg(Color::Idx(0)).with_bg(Color::Idx(4)).bold(),
+            tab_style: Style::fg(Color::Idx(8)),
+            active_tab_style: Style::fg(Color::Idx(4)).bold(),
+            mode_style: Style::fg(Color::Idx(0)).with_bg(Color::Idx(3)).bold(),
+            has_left: false,
+            has_right: false,
+            interval_ms: 1000,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BorderConfig {
+    pub active: Color,
+    pub inactive: Color,
+}
+
+impl Default for BorderConfig {
+    fn default() -> Self {
+        BorderConfig {
+            active: Color::Idx(4),
+            inactive: Color::Idx(8),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub shell: Option<String>,
+    pub term: String,
+    pub scrollback: usize,
+    pub mouse: bool,
+    pub border: BorderConfig,
+    pub status: StatusConfig,
+    pub keys: HashMap<Chord, Binding>,
+    pub floats: BTreeMap<String, FloatSpec>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            shell: None,
+            term: "xterm-256color".into(),
+            scrollback: 10_000,
+            mouse: true,
+            border: BorderConfig::default(),
+            status: StatusConfig::default(),
+            keys: default_keys(),
+            floats: default_floats(),
+        }
+    }
+}
+
+impl Config {
+    /// The shell to run in new panes.
+    pub fn shell_argv(&self) -> Vec<String> {
+        if let Some(sh) = &self.shell {
+            return vec![sh.clone()];
+        }
+        match std::env::var("SHELL") {
+            Ok(sh) if !sh.is_empty() => vec![sh],
+            _ => vec!["/bin/sh".into()],
+        }
+    }
+
+    /// Chords that still work while the session is locked.
+    pub fn lock_chords(&self) -> Vec<Chord> {
+        self.keys
+            .iter()
+            .filter(|(_, b)| matches!(b, Binding::Action(Action::Lock)))
+            .map(|(c, _)| *c)
+            .collect()
+    }
+}
+
+fn bind(map: &mut HashMap<Chord, Binding>, chord: &str, action: Action) {
+    let c = Chord::parse(chord).expect("default chord parses");
+    map.insert(c, Binding::Action(action));
+}
+
+/// The built-in keymap. Every entry can be replaced or removed (`= false`)
+/// from `init.lua`.
+pub fn default_keys() -> HashMap<Chord, Binding> {
+    use Action::*;
+    let mut m = HashMap::new();
+    for (k, d) in [
+        ("h", Dir::Left),
+        ("j", Dir::Down),
+        ("k", Dir::Up),
+        ("l", Dir::Right),
+    ] {
+        bind(&mut m, &format!("alt+{k}"), Focus(d));
+        bind(&mut m, &format!("alt+shift+{k}"), Resize(d, 2));
+    }
+    for (k, d) in [
+        ("left", Dir::Left),
+        ("down", Dir::Down),
+        ("up", Dir::Up),
+        ("right", Dir::Right),
+    ] {
+        bind(&mut m, &format!("alt+{k}"), Focus(d));
+        bind(&mut m, &format!("alt+shift+{k}"), Resize(d, 2));
+    }
+    bind(&mut m, "alt+n", Split(SplitKind::Auto));
+    bind(&mut m, "alt+v", Split(SplitKind::Right));
+    bind(&mut m, "alt+s", Split(SplitKind::Down));
+    bind(&mut m, "alt+x", ClosePane);
+    bind(&mut m, "alt+z", Zoom);
+    bind(&mut m, "alt+=", Equalize);
+    bind(&mut m, "alt+t", TabNew);
+    bind(&mut m, "alt+i", TabPrev);
+    bind(&mut m, "alt+o", TabNext);
+    bind(&mut m, "alt+tab", TabLast);
+    bind(&mut m, "alt+r", TabRename);
+    for i in 1..=9 {
+        bind(&mut m, &format!("alt+{i}"), TabSelect(i));
+    }
+    bind(&mut m, "alt+f", FloatToggle("scratch".into()));
+    bind(&mut m, "alt+shift+f", FloatHideAll);
+    bind(&mut m, "alt+w", SessionPicker);
+    bind(&mut m, "alt+shift+r", SessionRename);
+    bind(&mut m, "alt+(", SessionPrev);
+    bind(&mut m, "alt+)", SessionNext);
+    bind(&mut m, "alt+u", Scroll);
+    bind(&mut m, "alt+g", Lock);
+    bind(&mut m, "alt+q", Detach);
+    m
+}
+
+pub fn default_floats() -> BTreeMap<String, FloatSpec> {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "scratch".to_string(),
+        FloatSpec {
+            title: Some("scratch".into()),
+            ..FloatSpec::default()
+        },
+    );
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_keys_cover_the_documented_chords() {
+        let k = default_keys();
+        let get = |s: &str| k.get(&Chord::parse(s).unwrap()).cloned();
+        assert_eq!(
+            get("alt+h"),
+            Some(Binding::Action(Action::Focus(Dir::Left)))
+        );
+        assert_eq!(
+            get("alt+H"),
+            Some(Binding::Action(Action::Resize(Dir::Left, 2)))
+        );
+        assert_eq!(
+            get("alt+f"),
+            Some(Binding::Action(Action::FloatToggle("scratch".into())))
+        );
+        assert_eq!(get("alt+q"), Some(Binding::Action(Action::Detach)));
+        assert_eq!(get("alt+3"), Some(Binding::Action(Action::TabSelect(3))));
+    }
+
+    #[test]
+    fn actions_parse_from_parts() {
+        assert_eq!(
+            Action::from_parts("focus", Some("left"), None),
+            Ok(Action::Focus(Dir::Left))
+        );
+        assert_eq!(
+            Action::from_parts("tab.select", None, Some(4)),
+            Ok(Action::TabSelect(4))
+        );
+        assert!(Action::from_parts("focus", Some("sideways"), None).is_err());
+        assert!(Action::from_parts("explode", None, None).is_err());
+    }
+}

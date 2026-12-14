@@ -1,0 +1,24 @@
+[package]
+name = "krax"
+version = "0.1.0"
+edition = "2024"
+description = "Terminal multiplexer with Alt-chord bindings, floating popups and a registration-style Lua config"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+compact_str = "0.9"
+crossterm = "0.29"
+libc = "0.2"
+libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "0d92d01ea5da465961d82f33a3eacbdb40b38a56" }
+mlua = { version = "0.12", features = ["lua54", "vendored", "serialize"] }
+postcard = { version = "1", features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-width = "0.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

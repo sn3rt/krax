@@ -1,0 +1,898 @@
+//! A pane's terminal state: libghostty-vt plus the bits a multiplexer needs
+//! (effects, encoders for keys/paste/mouse/focus, a cell cache for rendering).
+//! Adapted from forn's `term.rs` without the GPU and image paths.
+
+use std::cell::{Cell as StdCell, RefCell};
+use std::rc::Rc;
+
+use compact_str::CompactString;
+use libghostty_vt::{
+    Terminal, effect,
+    fmt::{Format, Formatter},
+    focus, key,
+    mode::Mode,
+    mouse,
+    point::{Coordinate, Point},
+    render::{CellIterator, Dirty, RenderState, RowIterator},
+    report::SizeReportSize,
+    screen::{CellContentTag, CellWide},
+    style::{StyleColor, Underline},
+    terminal::{CursorStyle, ScrollViewport},
+};
+
+use super::grid::{self, Cell, CursorShape, attr};
+use super::pty::{CELL_H, CELL_W};
+use crate::keys::{KeyCode, KeyEvent, KeyKind, Mods};
+use crate::proto::{MouseButton, MouseKind};
+
+/// Side effects raised while feeding output into the terminal.
+#[derive(Debug, Clone)]
+pub enum TermEffect {
+    /// Bytes the terminal wants written back to the program (query replies).
+    PtyWrite(Vec<u8>),
+    Title(String),
+    Pwd(String),
+    Bell,
+    Clipboard(String),
+    Notify {
+        title: String,
+        body: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenFormat {
+    Vt,
+    Plain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneCursor {
+    pub x: u16,
+    pub y: u16,
+    pub visible: bool,
+    pub shape: CursorShape,
+    pub blink: bool,
+}
+
+struct Collector {
+    queue: Rc<RefCell<Vec<TermEffect>>>,
+    size: Rc<StdCell<(u16, u16)>>,
+}
+
+impl effect::OnPtyWrite for Collector {
+    fn on_pty_write(&mut self, _t: &Terminal<'_>, data: &[u8]) {
+        self.queue
+            .borrow_mut()
+            .push(TermEffect::PtyWrite(data.to_vec()));
+    }
+}
+
+impl effect::OnBell for Collector {
+    fn on_bell(&mut self, _t: &Terminal<'_>) {
+        self.queue.borrow_mut().push(TermEffect::Bell);
+    }
+}
+
+impl effect::OnTitleChanged for Collector {
+    fn on_title_changed(&mut self, t: &Terminal<'_>) {
+        if let Ok(bytes) = t.title() {
+            self.queue.borrow_mut().push(TermEffect::Title(
+                String::from_utf8_lossy(bytes).into_owned(),
+            ));
+        }
+    }
+}
+
+impl effect::OnPwdChanged for Collector {
+    fn on_pwd_changed(&mut self, t: &Terminal<'_>) {
+        if let Ok(bytes) = t.pwd() {
+            self.queue
+                .borrow_mut()
+                .push(TermEffect::Pwd(String::from_utf8_lossy(bytes).into_owned()));
+        }
+    }
+}
+
+impl effect::OnSize for Collector {
+    fn on_size(&mut self, _t: &Terminal<'_>) -> Option<SizeReportSize> {
+        let (cols, rows) = self.size.get();
+        Some(SizeReportSize {
+            rows,
+            columns: cols,
+            cell_width: CELL_W as u32,
+            cell_height: CELL_H as u32,
+        })
+    }
+}
+
+impl effect::OnDeviceAttributes for Collector {
+    fn on_device_attributes(&mut self, _t: &Terminal<'_>) -> Option<effect::DeviceAttributes> {
+        const FEATURES: [effect::DeviceAttributeFeature; 2] = [
+            effect::DeviceAttributeFeature::ANSI_COLOR,
+            effect::DeviceAttributeFeature::CLIPBOARD,
+        ];
+        Some(effect::DeviceAttributes {
+            primary: effect::PrimaryDeviceAttributes::new(
+                effect::ConformanceLevel::VT220,
+                &FEATURES,
+            ),
+            secondary: effect::SecondaryDeviceAttributes {
+                device_type: effect::DeviceType::VT220,
+                firmware_version: 0,
+                rom_cartridge: 0,
+            },
+            tertiary: effect::TertiaryDeviceAttributes::default(),
+        })
+    }
+}
+
+impl effect::OnXtversion for Collector {
+    fn on_xtversion<'t>(&mut self, _t: &'t Terminal<'_>) -> Option<&'t [u8]> {
+        Some(concat!("krax ", env!("CARGO_PKG_VERSION")).as_bytes())
+    }
+}
+
+impl effect::OnDesktopNotification for Collector {
+    fn on_desktop_notification(&mut self, _t: &Terminal<'_>, n: effect::DesktopNotification<'_>) {
+        self.queue.borrow_mut().push(TermEffect::Notify {
+            title: String::from_utf8_lossy(n.title()).into_owned(),
+            body: String::from_utf8_lossy(n.body()).into_owned(),
+        });
+    }
+}
+
+impl effect::OnClipboardWrite for Collector {
+    fn on_clipboard_write<'t>(
+        &mut self,
+        _t: &'t Terminal<'_>,
+        write: effect::ClipboardWrite<'t>,
+    ) -> effect::Replied {
+        for item in write.contents() {
+            if item.mime.is_empty() || item.mime.starts_with(b"text/plain") {
+                self.queue.borrow_mut().push(TermEffect::Clipboard(
+                    String::from_utf8_lossy(item.data).into_owned(),
+                ));
+                break;
+            }
+        }
+        write.reply(Ok(())).finish()
+    }
+}
+
+pub struct Term {
+    terminal: Terminal<'static>,
+    render_state: RenderState<'static>,
+    row_iter: RowIterator<'static>,
+    cell_iter: CellIterator<'static>,
+    key_encoder: key::Encoder<'static>,
+    mouse_encoder: mouse::Encoder<'static>,
+    effects: Rc<RefCell<Vec<TermEffect>>>,
+    size: Rc<StdCell<(u16, u16)>>,
+    cols: u16,
+    rows: u16,
+    cache: Vec<Cell>,
+    cursor: PaneCursor,
+    force: bool,
+    /// Bumped whenever the cached cells or cursor change.
+    pub generation: u64,
+}
+
+impl Term {
+    pub fn new(cols: u16, rows: u16, scrollback: usize) -> Result<Self, String> {
+        let cols = cols.max(2);
+        let rows = rows.max(1);
+        let err = |e: libghostty_vt::error::Error| format!("libghostty-vt: {e:?}");
+        let mut terminal = Terminal::new(cols, rows).map_err(err)?;
+        terminal
+            .resize(cols, rows, CELL_W as u32, CELL_H as u32)
+            .map_err(err)?;
+        terminal
+            .set_scrollback_max_lines(Some(scrollback))
+            .map_err(err)?;
+
+        let effects = Rc::new(RefCell::new(Vec::new()));
+        let size = Rc::new(StdCell::new((cols, rows)));
+        terminal
+            .register_effects(Collector {
+                queue: Rc::clone(&effects),
+                size: Rc::clone(&size),
+            })
+            .map_err(err)?
+            .with_on_pty_write()
+            .map_err(err)?
+            .with_on_bell()
+            .map_err(err)?
+            .with_on_title_changed()
+            .map_err(err)?
+            .with_on_pwd_changed()
+            .map_err(err)?
+            .with_on_size()
+            .map_err(err)?
+            .with_on_device_attributes()
+            .map_err(err)?
+            .with_on_xtversion()
+            .map_err(err)?
+            .with_on_desktop_notification()
+            .map_err(err)?
+            .with_on_clipboard_write()
+            .map_err(err)?;
+
+        Ok(Self {
+            terminal,
+            render_state: RenderState::new().map_err(err)?,
+            row_iter: RowIterator::new().map_err(err)?,
+            cell_iter: CellIterator::new().map_err(err)?,
+            key_encoder: key::Encoder::new().map_err(err)?,
+            mouse_encoder: mouse::Encoder::new().map_err(err)?,
+            effects,
+            size,
+            cols,
+            rows,
+            cache: vec![Cell::default(); cols as usize * rows as usize],
+            cursor: PaneCursor {
+                x: 0,
+                y: 0,
+                visible: true,
+                shape: CursorShape::Block,
+                blink: false,
+            },
+            force: true,
+            generation: 0,
+        })
+    }
+
+    pub fn cols(&self) -> u16 {
+        self.cols
+    }
+
+    pub fn rows(&self) -> u16 {
+        self.rows
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) {
+        self.terminal.vt_write(bytes);
+    }
+
+    pub fn drain_effects(&mut self) -> Vec<TermEffect> {
+        std::mem::take(&mut *self.effects.borrow_mut())
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        let cols = cols.max(2);
+        let rows = rows.max(1);
+        if cols == self.cols && rows == self.rows {
+            return;
+        }
+        self.cols = cols;
+        self.rows = rows;
+        let _ = self
+            .terminal
+            .resize(cols, rows, CELL_W as u32, CELL_H as u32);
+        self.size.set((cols, rows));
+        self.cache = vec![Cell::default(); cols as usize * rows as usize];
+        self.force = true;
+    }
+
+    pub fn title(&self) -> String {
+        self.terminal
+            .title()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default()
+    }
+
+    pub fn mode(&self, mode: Mode) -> bool {
+        self.terminal.mode(mode).unwrap_or(false)
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.mode(Mode::ALT_SCREEN_SAVE)
+            || self.mode(Mode::ALT_SCREEN)
+            || self.mode(Mode::ALT_SCREEN_LEGACY)
+    }
+
+    pub fn mouse_tracking(&self) -> bool {
+        self.terminal.is_mouse_tracking().unwrap_or(false)
+    }
+
+    /// Lines the viewport is scrolled up from the bottom.
+    pub fn scroll_offset(&self) -> usize {
+        match self.terminal.scrollbar() {
+            Ok(sb) => sb.total.saturating_sub(sb.offset + sb.len) as usize,
+            Err(_) => 0,
+        }
+    }
+
+    pub fn scrollback_len(&self) -> usize {
+        match self.terminal.scrollbar() {
+            Ok(sb) => sb.total.saturating_sub(sb.len) as usize,
+            Err(_) => 0,
+        }
+    }
+
+    pub fn scroll(&mut self, delta: isize) {
+        let _ = self.terminal.scroll_viewport(ScrollViewport::Delta(delta));
+        self.force = true;
+    }
+
+    pub fn scroll_top(&mut self) {
+        let _ = self.terminal.scroll_viewport(ScrollViewport::Top);
+        self.force = true;
+    }
+
+    pub fn scroll_bottom(&mut self) {
+        if self.scroll_offset() > 0 {
+            let _ = self.terminal.scroll_viewport(ScrollViewport::Bottom);
+            self.force = true;
+        }
+    }
+
+    pub fn jump_prompt(&mut self, delta: isize) {
+        let _ = self
+            .terminal
+            .scroll_viewport(ScrollViewport::DeltaPrompt(delta));
+        self.force = true;
+    }
+
+    /// Pull the latest screen into the cell cache. Returns whether anything changed.
+    pub fn refresh(&mut self) -> bool {
+        let Ok(snapshot) = self.render_state.update(&self.terminal) else {
+            return false;
+        };
+        let dirty = snapshot.dirty().unwrap_or(Dirty::Full);
+
+        let cursor = match snapshot.cursor() {
+            Ok(c) => {
+                let (x, y) = c.viewport.map(|v| (v.x, v.y)).unwrap_or((0, 0));
+                PaneCursor {
+                    x,
+                    y,
+                    visible: c.visible && c.viewport.is_some(),
+                    shape: match c.visual_style {
+                        CursorStyle::Bar => CursorShape::Bar,
+                        CursorStyle::Underline => CursorShape::Underline,
+                        _ => CursorShape::Block,
+                    },
+                    blink: c.blinking,
+                }
+            }
+            Err(_) => self.cursor,
+        };
+        let cursor_changed = cursor != self.cursor;
+        self.cursor = cursor;
+
+        if !self.force && matches!(dirty, Dirty::Clean) {
+            if cursor_changed {
+                self.generation += 1;
+            }
+            return cursor_changed;
+        }
+
+        let full = self.force || matches!(dirty, Dirty::Full);
+        let cols = self.cols as usize;
+        let Ok(mut rows) = self.row_iter.update(&snapshot) else {
+            return false;
+        };
+        let mut y = 0usize;
+        let mut text = String::new();
+        while let Some(row) = rows.next() {
+            if y >= self.rows as usize {
+                break;
+            }
+            if full || row.dirty().unwrap_or(true) {
+                let base = y * cols;
+                for c in &mut self.cache[base..base + cols] {
+                    *c = Cell::default();
+                }
+                if let Ok(mut cells) = self.cell_iter.update(row) {
+                    let mut x = 0usize;
+                    while let Some(cell) = cells.next() {
+                        if x >= cols {
+                            break;
+                        }
+                        self.cache[base + x] = convert_cell(cell, &mut text);
+                        x += 1;
+                    }
+                }
+                let _ = row.set_dirty(false);
+            }
+            y += 1;
+        }
+        let _ = snapshot.clean();
+        self.force = false;
+        self.generation += 1;
+        true
+    }
+
+    pub fn cell(&self, x: u16, y: u16) -> &Cell {
+        &self.cache[y as usize * self.cols as usize + x as usize]
+    }
+
+    pub fn cursor(&self) -> PaneCursor {
+        self.cursor
+    }
+
+    /// Encode a key for the program, honouring its modes (kitty keyboard
+    /// protocol, cursor-key mode, modifyOtherKeys, ...).
+    pub fn encode_key(&mut self, ev: &KeyEvent) -> Vec<u8> {
+        let Some(vt_key) = vt_key(ev.code) else {
+            return Vec::new();
+        };
+        self.key_encoder
+            .set_options_from_terminal(&self.terminal)
+            .set_alt_esc_prefix(true);
+        let Ok(mut kev) = key::Event::new() else {
+            return Vec::new();
+        };
+        let action = match ev.kind {
+            KeyKind::Press => key::Action::Press,
+            KeyKind::Repeat => key::Action::Repeat,
+            KeyKind::Release => key::Action::Release,
+        };
+        kev.set_action(action)
+            .set_key(vt_key)
+            .set_mods(vt_mods(ev.mods));
+        if let KeyCode::Char(c) = ev.code {
+            let unshifted = c.to_ascii_lowercase();
+            kev.set_unshifted_codepoint(unshifted);
+            if !ev.mods.ctrl() {
+                let text = ev.text().unwrap_or_default();
+                if !text.is_empty() {
+                    kev.set_utf8(Some(text));
+                    if ev.mods.shift() && !ev.mods.alt() && !ev.mods.sup() {
+                        kev.set_consumed_mods(key::Mods::SHIFT);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(16);
+        if self.key_encoder.encode_to_vec(&kev, &mut out).is_ok() {
+            out
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn encode_paste(&self, text: &str) -> Vec<u8> {
+        let sanitized = text
+            .replace("\x1b[201~", "")
+            .replace("\r\n", "\r")
+            .replace('\n', "\r");
+        if self.mode(Mode::BRACKETED_PASTE) {
+            let mut out = Vec::with_capacity(sanitized.len() + 12);
+            out.extend_from_slice(b"\x1b[200~");
+            out.extend_from_slice(sanitized.as_bytes());
+            out.extend_from_slice(b"\x1b[201~");
+            out
+        } else {
+            sanitized.into_bytes()
+        }
+    }
+
+    pub fn encode_focus(&self, focused: bool) -> Vec<u8> {
+        if !self.mode(Mode::FOCUS_EVENT) {
+            return Vec::new();
+        }
+        let ev = if focused {
+            focus::Event::Gained
+        } else {
+            focus::Event::Lost
+        };
+        let mut buf = [0u8; 8];
+        match ev.encode(&mut buf) {
+            Ok(n) => buf[..n].to_vec(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Encode a mouse event at pane-local cell coordinates.
+    pub fn encode_mouse(
+        &mut self,
+        kind: MouseKind,
+        button: MouseButton,
+        col: u16,
+        row: u16,
+        mods: Mods,
+        any_pressed: bool,
+    ) -> Vec<u8> {
+        if !self.mouse_tracking() {
+            return Vec::new();
+        }
+        self.mouse_encoder
+            .set_options_from_terminal(&self.terminal)
+            .set_any_button_pressed(any_pressed);
+        let _ = self.mouse_encoder.set_size(mouse::EncoderSize {
+            screen_width: self.cols as u32 * CELL_W as u32,
+            screen_height: self.rows as u32 * CELL_H as u32,
+            cell_width: CELL_W as u32,
+            cell_height: CELL_H as u32,
+            ..Default::default()
+        });
+        let Ok(mut ev) = mouse::Event::new() else {
+            return Vec::new();
+        };
+        let (action, btn) = match kind {
+            MouseKind::Down => (mouse::Action::Press, vt_button(button)),
+            MouseKind::Up => (mouse::Action::Release, vt_button(button)),
+            MouseKind::Drag => (mouse::Action::Motion, vt_button(button)),
+            MouseKind::Moved => (mouse::Action::Motion, None),
+            MouseKind::ScrollUp => (mouse::Action::Press, Some(mouse::Button::Four)),
+            MouseKind::ScrollDown => (mouse::Action::Press, Some(mouse::Button::Five)),
+            MouseKind::ScrollLeft => (mouse::Action::Press, Some(mouse::Button::Six)),
+            MouseKind::ScrollRight => (mouse::Action::Press, Some(mouse::Button::Seven)),
+        };
+        ev.set_action(action)
+            .set_button(btn)
+            .set_mods(vt_mods(mods))
+            .set_position(mouse::Position {
+                x: col as f32 * CELL_W as f32 + CELL_W as f32 / 2.0,
+                y: row as f32 * CELL_H as f32 + CELL_H as f32 / 2.0,
+            });
+        let mut out = Vec::with_capacity(16);
+        if self.mouse_encoder.encode_to_vec(&ev, &mut out).is_ok() {
+            out
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The visible viewport as text, either with VT styling or plain.
+    pub fn screen_text(&self, format: ScreenFormat, max_bytes: usize) -> String {
+        let Ok(mut formatter) = Formatter::new(&self.terminal) else {
+            return String::new();
+        };
+        let f = match format {
+            ScreenFormat::Vt => Format::Vt,
+            ScreenFormat::Plain => Format::Plain,
+        };
+        if formatter
+            .set_format(f)
+            .and_then(|f| f.set_trim(false))
+            .is_err()
+        {
+            return String::new();
+        }
+        if let (Ok(start), Ok(end)) = (
+            self.terminal
+                .grid_ref(Point::Viewport(Coordinate { x: 0, y: 0 })),
+            self.terminal.grid_ref(Point::Viewport(Coordinate {
+                x: self.cols - 1,
+                y: (self.rows - 1) as u32,
+            })),
+        ) {
+            let sel = self.terminal.select(start, end, false);
+            let _ = formatter.set_selection(Some(sel));
+        }
+        let Ok(bytes) = formatter.format_alloc(None) else {
+            return String::new();
+        };
+        let capped = if max_bytes > 0 && bytes.len() > max_bytes {
+            &bytes[..max_bytes]
+        } else {
+            &bytes[..]
+        };
+        String::from_utf8_lossy(capped).into_owned()
+    }
+
+    /// Plain text of the whole scrollback plus screen (copy mode).
+    pub fn all_lines(&self) -> Vec<String> {
+        let Ok(mut formatter) = Formatter::new(&self.terminal) else {
+            return Vec::new();
+        };
+        if formatter
+            .set_format(Format::Plain)
+            .and_then(|f| f.set_trim(true))
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let Ok(bytes) = formatter.format_alloc(None) else {
+            return Vec::new();
+        };
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+fn convert_cell(cell: &libghostty_vt::render::CellIteration<'_, '_>, text: &mut String) -> Cell {
+    let raw = cell.raw_cell().ok();
+    let wide = raw.and_then(|r| r.wide().ok()).unwrap_or(CellWide::Narrow);
+    let style = cell.style().unwrap_or_default();
+    let mut st = grid::Style {
+        fg: conv_color(style.fg_color),
+        bg: conv_color(style.bg_color),
+        ul: conv_color(style.underline_color),
+        attrs: 0,
+    };
+    if let Some(r) = raw {
+        match r.content_tag() {
+            Ok(CellContentTag::BgColorPalette) => {
+                if let Ok(p) = r.bg_color_palette() {
+                    st.bg = grid::Color::Idx(p.0);
+                }
+            }
+            Ok(CellContentTag::BgColorRgb) => {
+                if let Ok(c) = r.bg_color_rgb() {
+                    st.bg = grid::Color::Rgb(c.r, c.g, c.b);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut a = 0u16;
+    if style.bold {
+        a |= attr::BOLD;
+    }
+    if style.faint {
+        a |= attr::FAINT;
+    }
+    if style.italic {
+        a |= attr::ITALIC;
+    }
+    if style.blink {
+        a |= attr::BLINK;
+    }
+    if style.inverse {
+        a |= attr::INVERSE;
+    }
+    if style.invisible {
+        a |= attr::INVISIBLE;
+    }
+    if style.strikethrough {
+        a |= attr::STRIKE;
+    }
+    if style.overline {
+        a |= attr::OVERLINE;
+    }
+    let ul = match style.underline {
+        Underline::None => 0,
+        Underline::Single => 1,
+        Underline::Double => 2,
+        Underline::Curly => 3,
+        Underline::Dotted => 4,
+        Underline::Dashed => 5,
+        _ => 1,
+    };
+    a |= ul << attr::UNDERLINE_SHIFT;
+    st.attrs = a;
+
+    match wide {
+        CellWide::SpacerTail => {
+            return Cell {
+                text: CompactString::const_new(""),
+                width: 0,
+                style: st,
+            };
+        }
+        CellWide::SpacerHead => return Cell::blank(st),
+        _ => {}
+    }
+    let len = cell.graphemes_len().unwrap_or(0);
+    let content = if len == 0 {
+        CompactString::const_new(" ")
+    } else if cell.graphemes_utf8(text).is_ok() && !text.is_empty() {
+        // Kitty unicode placeholders cannot be drawn by the outer terminal.
+        if text.starts_with('\u{10EEEE}') {
+            CompactString::const_new(" ")
+        } else {
+            CompactString::new(text.as_str())
+        }
+    } else {
+        CompactString::const_new(" ")
+    };
+    Cell {
+        text: content,
+        width: if matches!(wide, CellWide::Wide) { 2 } else { 1 },
+        style: st,
+    }
+}
+
+fn conv_color(c: StyleColor) -> grid::Color {
+    match c {
+        StyleColor::None => grid::Color::Default,
+        StyleColor::Palette(p) => grid::Color::Idx(p.0),
+        StyleColor::Rgb(rgb) => grid::Color::Rgb(rgb.r, rgb.g, rgb.b),
+    }
+}
+
+fn vt_mods(m: Mods) -> key::Mods {
+    let mut out = key::Mods::empty();
+    if m.ctrl() {
+        out |= key::Mods::CTRL;
+    }
+    if m.alt() {
+        out |= key::Mods::ALT;
+    }
+    if m.shift() {
+        out |= key::Mods::SHIFT;
+    }
+    if m.sup() {
+        out |= key::Mods::SUPER;
+    }
+    out
+}
+
+fn vt_button(b: MouseButton) -> Option<mouse::Button> {
+    match b {
+        MouseButton::Left => Some(mouse::Button::Left),
+        MouseButton::Right => Some(mouse::Button::Right),
+        MouseButton::Middle => Some(mouse::Button::Middle),
+        MouseButton::None => None,
+    }
+}
+
+/// Map a key to the physical key libghostty expects (US layout for symbols).
+fn vt_key(code: KeyCode) -> Option<key::Key> {
+    use key::Key as K;
+    Some(match code {
+        KeyCode::Enter => K::Enter,
+        KeyCode::Tab => K::Tab,
+        KeyCode::Backspace => K::Backspace,
+        KeyCode::Esc => K::Escape,
+        KeyCode::Left => K::ArrowLeft,
+        KeyCode::Right => K::ArrowRight,
+        KeyCode::Up => K::ArrowUp,
+        KeyCode::Down => K::ArrowDown,
+        KeyCode::Home => K::Home,
+        KeyCode::End => K::End,
+        KeyCode::PageUp => K::PageUp,
+        KeyCode::PageDown => K::PageDown,
+        KeyCode::Insert => K::Insert,
+        KeyCode::Delete => K::Delete,
+        KeyCode::F(n) => match n {
+            1 => K::F1,
+            2 => K::F2,
+            3 => K::F3,
+            4 => K::F4,
+            5 => K::F5,
+            6 => K::F6,
+            7 => K::F7,
+            8 => K::F8,
+            9 => K::F9,
+            10 => K::F10,
+            11 => K::F11,
+            12 => K::F12,
+            13 => K::F13,
+            14 => K::F14,
+            15 => K::F15,
+            16 => K::F16,
+            17 => K::F17,
+            18 => K::F18,
+            19 => K::F19,
+            20 => K::F20,
+            21 => K::F21,
+            22 => K::F22,
+            23 => K::F23,
+            24 => K::F24,
+            _ => return None,
+        },
+        KeyCode::Char(c) => match c.to_ascii_lowercase() {
+            'a' => K::A,
+            'b' => K::B,
+            'c' => K::C,
+            'd' => K::D,
+            'e' => K::E,
+            'f' => K::F,
+            'g' => K::G,
+            'h' => K::H,
+            'i' => K::I,
+            'j' => K::J,
+            'k' => K::K,
+            'l' => K::L,
+            'm' => K::M,
+            'n' => K::N,
+            'o' => K::O,
+            'p' => K::P,
+            'q' => K::Q,
+            'r' => K::R,
+            's' => K::S,
+            't' => K::T,
+            'u' => K::U,
+            'v' => K::V,
+            'w' => K::W,
+            'x' => K::X,
+            'y' => K::Y,
+            'z' => K::Z,
+            '0' | ')' => K::Digit0,
+            '1' | '!' => K::Digit1,
+            '2' | '@' => K::Digit2,
+            '3' | '#' => K::Digit3,
+            '4' | '$' => K::Digit4,
+            '5' | '%' => K::Digit5,
+            '6' | '^' => K::Digit6,
+            '7' | '&' => K::Digit7,
+            '8' | '*' => K::Digit8,
+            '9' | '(' => K::Digit9,
+            ' ' => K::Space,
+            '-' | '_' => K::Minus,
+            '=' | '+' => K::Equal,
+            '[' | '{' => K::BracketLeft,
+            ']' | '}' => K::BracketRight,
+            '\\' | '|' => K::Backslash,
+            ';' | ':' => K::Semicolon,
+            '\'' | '"' => K::Quote,
+            '`' | '~' => K::Backquote,
+            ',' | '<' => K::Comma,
+            '.' | '>' => K::Period,
+            '/' | '?' => K::Slash,
+            _ => K::Unidentified,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_text_and_keeps_palette_colors() {
+        let mut t = Term::new(20, 3, 100).unwrap();
+        t.write(b"hi \x1b[31mred\x1b[0m \x1b[38;2;1;2;3mrgb");
+        assert!(t.refresh());
+        assert_eq!(t.cell(0, 0).text, "h");
+        assert_eq!(t.cell(3, 0).style.fg, grid::Color::Idx(1));
+        assert_eq!(t.cell(7, 0).style.fg, grid::Color::Rgb(1, 2, 3));
+        // Nothing changed: no refresh needed.
+        assert!(!t.refresh());
+    }
+
+    #[test]
+    fn wide_chars_get_a_spacer() {
+        let mut t = Term::new(10, 1, 10).unwrap();
+        t.write("日x".as_bytes());
+        t.refresh();
+        assert_eq!(t.cell(0, 0).width, 2);
+        assert_eq!(t.cell(1, 0).width, 0);
+        assert_eq!(t.cell(2, 0).text, "x");
+    }
+
+    #[test]
+    fn encodes_keys_for_the_program() {
+        let mut t = Term::new(10, 2, 10).unwrap();
+        assert_eq!(
+            t.encode_key(&KeyEvent::press(KeyCode::Char('a'), Mods::NONE)),
+            b"a"
+        );
+        assert_eq!(
+            t.encode_key(&KeyEvent::press(KeyCode::Char('c'), Mods::CTRL)),
+            b"\x03"
+        );
+        assert_eq!(
+            t.encode_key(&KeyEvent::press(KeyCode::Char('x'), Mods::ALT)),
+            b"\x1bx"
+        );
+        assert_eq!(
+            t.encode_key(&KeyEvent::press(KeyCode::Enter, Mods::NONE)),
+            b"\r"
+        );
+        assert_eq!(
+            t.encode_key(&KeyEvent::press(KeyCode::Up, Mods::NONE)),
+            b"\x1b[A"
+        );
+        assert_eq!(
+            t.encode_key(&KeyEvent::press(KeyCode::Char('a'), Mods::SHIFT)),
+            b"A"
+        );
+    }
+
+    #[test]
+    fn answers_device_queries_through_effects() {
+        let mut t = Term::new(10, 2, 10).unwrap();
+        t.write(b"\x1b[c");
+        let effects = t.drain_effects();
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, TermEffect::PtyWrite(b) if b.starts_with(b"\x1b[?")))
+        );
+    }
+
+    #[test]
+    fn screen_text_plain() {
+        let mut t = Term::new(10, 2, 10).unwrap();
+        t.write(b"hello");
+        assert!(t.screen_text(ScreenFormat::Plain, 0).contains("hello"));
+    }
+}

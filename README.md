@@ -1,0 +1,104 @@
+# krax
+
+A terminal multiplexer driven by Alt chords: sessions you can detach from and
+reattach to, tabs, splits, and floating popups you can show and hide while
+the program inside keeps running (yazi, claude, lazygit, a scratch shell).
+
+One server per `-L` name owns every session, PTY and screen (parsed with
+libghostty-vt). Clients are thin: they forward keys and draw what the server
+sends. Configuration is Lua (`~/.config/krax/init.lua`).
+
+## Build
+
+```sh
+direnv allow          # or: nix develop
+cargo build --release
+nix build             # ./result/bin/krax
+```
+
+## Use
+
+```sh
+krax                      # attach to the session named after this directory, or create it
+krax new -s work -c ~/src # new session (-d: don't attach, -A: attach if it exists, -- cmd)
+krax a [-t work]          # attach (most recent session by default)
+krax ls                   # list sessions
+krax kill -t work         # kill a session
+krax rename work play
+krax kill-server
+krax float --wait -- fzf  # ad-hoc float in the current session; exit code passes through
+```
+
+Inside a pane, `$KRAX` is set; `krax` refuses to nest unless given `-f`.
+
+## Keys
+
+No prefix: Alt chords act directly, everything else goes to the focused pane.
+
+| key | action | key | action |
+|---|---|---|---|
+| alt+h/j/k/l, alt+arrows | focus pane | alt+shift+h/j/k/l | resize |
+| alt+n | new pane (splits the longer side) | alt+v / alt+s | split right / down |
+| alt+x | close pane | alt+z | zoom |
+| alt+= | equalize | alt+t | new tab |
+| alt+1..9 | go to tab | alt+i / alt+o | previous / next tab |
+| alt+tab | last tab | alt+r | rename tab |
+| alt+f | toggle the scratch float | alt+shift+f | hide all floats |
+| alt+w | sessions & tabs picker | alt+shift+r | rename session |
+| alt+( / alt+) | previous / next session | alt+u | scroll / copy mode |
+| alt+g | lock (only alt+g works until pressed again) | alt+q | detach |
+
+- **Picker:** `j`/`k` move, `enter` switches, `n` new, `r` rename, `x` kill, `q` closes.
+- **Scroll mode:** `j`/`k` and `ctrl+d`/`u`/`f`/`b` move, `g`/`G` go to the top or bottom, `[`/`]` jump between prompts. Press `v` to mark, then `y` or `enter` to copy over OSC 52. `q` exits.
+- **Mouse:** click focuses or picks a tab, and the wheel scrolls. If the program asked for the mouse, events go to it.
+
+## Config
+
+`~/.config/krax/init.lua`. See [`config/init.lua`](config/init.lua) for a
+fuller example. The file assigns settings, registers behaviour and returns
+nothing. Anything it doesn't mention keeps its default.
+
+```lua
+local krax = require("krax")
+
+krax.scrollback = 20000
+krax.border = { active = "#7aa2f7", inactive = "#414868" }
+
+krax.floats.yazi = { command = "yazi", cwd = "pane", per_cwd = true, width = 90, height = 85 }
+krax.keys["alt+y"] = krax.action.float.toggle("yazi")
+krax.keys["alt+q"] = false                       -- unbind a default
+krax.keys["alt+p"] = function(ctx) ctx.notify(ctx.pane().cwd) end
+
+krax.status.right = function(ctx) return os.date(" %H:%M ") end
+krax.on.pane_exit(function(ev) end)              -- attach, detach, session_created, session_closed,
+                                                 -- pane_exit, cwd, title, bell, float_show, float_hide
+```
+
+- **Floats:** set `command` (a string or an argv list), `cwd` (`"pane"`, `"session"` or a path), `width` and `height` in percent, optional `x` and `y`, plus `title`, `per_cwd` (one instance per directory) and `close_on_exit`. Hiding a float keeps its program running.
+- **Errors:**
+  - `krax config check [path]` loads a config and reports problems.
+  - A raise while loading the config is fatal and names file and line.
+  - A raise inside a handler is reported and survived.
+  - `krax.action.reload()` reloads, and keeps the old config if the new one fails.
+- **Plugins** follow neovim's runtimepath, in `~/.config/krax/`:
+  - files under `plugin/*.lua` run;
+  - modules under `lua/` are `require`d;
+  - `pack/*/start/*` and `after/` work as in neovim.
+  - `--no-plugins` turns them all off.
+
+## Talking to krax from other programs
+
+The socket is `$XDG_RUNTIME_DIR/krax/<name>.sock`, or `$KRAX_SOCKET` inside a pane.
+
+- **Framing:** each message is a 4-byte big-endian length followed by a JSON body.
+- **Requests and replies:** a request is `{"call": "panes", "args": [...]}`. The reply is `{"ok": true, "n": 1, "result": [...]}` or `{"ok": false, "error": "..."}`.
+- **Connections** stay open between calls.
+
+```sh
+krax api sessions
+krax api screen_text '{"format":"vt"}'
+krax lua-api > krax.lua   # plain-Lua client for other tools (connect / fetch / verbs)
+```
+
+- **Exposed verbs:** `sessions session tabs panes pane floats screen_text cwd focus float_show float_hide float_toggle select_tab rename notify act verbs client`. They are the same functions the config uses as `krax.live`.
+- **CLI-only verbs** (`new_session kill_session float_open send kill_server`) give the same power as a shell running as your user. Only same-uid peers are accepted.

@@ -1,0 +1,1145 @@
+//! Everything the server knows: sessions, tabs, panes, floats and attached
+//! clients. All of it is owned here and changed only through `State`
+//! methods, so the Lua host (`krax.live`) and the socket API act on the same
+//! data the keybindings do.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use serde_json::{Value, json};
+
+use super::grid::{CursorState, Grid, Style};
+use super::layout::{Node, PaneId, Rect, Sep};
+use super::pty::{Pty, SpawnSpec};
+use super::term::{Term, TermEffect};
+use crate::config::{Config, FloatCwd, FloatSpec, StatusPosition};
+use crate::proto::ServerMsg;
+
+pub type SessionId = u32;
+pub type TabId = u32;
+pub type FloatId = u32;
+pub type ClientId = u32;
+pub type ConnId = u64;
+
+pub struct Pane {
+    pub pty: Pty,
+    pub term: Term,
+    /// Working directory reported by the shell (OSC 7), if any.
+    pub osc_cwd: Option<String>,
+    pub process: String,
+    /// Exit code once the child has gone (for floats that stay open).
+    pub exited: Option<i32>,
+}
+
+impl Pane {
+    pub fn cwd(&self) -> Option<PathBuf> {
+        if let Some(c) = &self.osc_cwd {
+            let path = c
+                .strip_prefix("file://")
+                .map(|rest| rest.find('/').map_or(rest, |i| &rest[i..]))
+                .unwrap_or(c);
+            let decoded = percent_decode(path);
+            if Path::new(&decoded).is_dir() {
+                return Some(PathBuf::from(decoded));
+            }
+        }
+        self.pty.child_cwd()
+    }
+}
+
+pub struct Tab {
+    pub id: TabId,
+    pub name: String,
+    /// Follow the focused pane's process name until renamed.
+    pub auto_name: bool,
+    pub root: Node,
+    pub focused: PaneId,
+    pub last_focused: Option<PaneId>,
+    pub zoomed: bool,
+}
+
+pub struct Float {
+    pub id: FloatId,
+    /// Config name (`krax.floats[name]`) or `float-<id>` for ad-hoc floats.
+    pub name: String,
+    /// Instance key: the working directory for `per_cwd` floats, else "".
+    pub key: String,
+    pub pane: PaneId,
+    pub visible: bool,
+    pub spec: FloatSpec,
+    pub title: String,
+    /// An API connection waiting for this float to exit (`krax float --wait`).
+    pub waiter: Option<ConnId>,
+}
+
+pub struct Session {
+    pub id: SessionId,
+    pub name: String,
+    pub cwd: PathBuf,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub last_tab: Option<usize>,
+    /// Z-ordered: the last one is on top.
+    pub floats: Vec<Float>,
+    /// Focus is on this float (when visible) instead of the tiled layout.
+    pub float_focus: Option<FloatId>,
+    pub created: u64,
+    pub last_used: u64,
+    /// Size of the pane area (excluding the status bar).
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Session {
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+    pub fn area(&self) -> Rect {
+        Rect::new(0, 0, self.cols, self.rows)
+    }
+    pub fn focused_float(&self) -> Option<&Float> {
+        let id = self.float_focus?;
+        self.floats.iter().find(|f| f.id == id && f.visible)
+    }
+    pub fn focused_pane(&self) -> PaneId {
+        match self.focused_float() {
+            Some(f) => f.pane,
+            None => self.tab().focused,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ScrollState {
+    pub pane: PaneId,
+    /// Cursor row inside the pane viewport.
+    pub row: u16,
+    /// Absolute line where a selection started.
+    pub anchor: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub enum PickerEntry {
+    Session(SessionId),
+    Tab(SessionId, usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct PickerState {
+    pub entries: Vec<PickerEntry>,
+    pub selected: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PromptKind {
+    RenameTab,
+    RenameSession(SessionId),
+    NewSession,
+    KillSession(SessionId),
+}
+
+#[derive(Clone, Debug)]
+pub struct PromptState {
+    pub kind: PromptKind,
+    pub label: String,
+    pub input: String,
+    /// Where to go back to when the prompt closes.
+    pub back_to_picker: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Mode {
+    Normal,
+    Locked,
+    Scroll(ScrollState),
+    Picker(PickerState),
+    Prompt(PromptState),
+}
+
+#[derive(Clone, Debug)]
+pub struct Segment {
+    pub text: String,
+    pub style: Style,
+}
+
+pub struct Client {
+    pub id: ClientId,
+    pub conn: ConnId,
+    pub session: SessionId,
+    pub cols: u16,
+    pub rows: u16,
+    pub mode: Mode,
+    pub prev: Option<Grid>,
+    pub prev_cursor: Option<CursorState>,
+    pub message: Option<(String, Instant)>,
+    pub last_used: u64,
+    pub title: String,
+    /// Bytes to pass straight through before the next frame (OSC 52, bell…).
+    pub passthrough: Vec<u8>,
+    pub status_left: Option<Vec<Segment>>,
+    pub status_right: Option<Vec<Segment>>,
+    /// Pane that received the last mouse press (drags go there too).
+    pub mouse_pane: Option<PaneId>,
+    pub mouse_buttons: u8,
+    /// Status bar tab hit regions from the last frame: `(x0, x1, tab index)`.
+    pub tab_hits: Vec<(u16, u16, usize)>,
+}
+
+/// Work the Lua host has to do once the state is no longer borrowed.
+#[derive(Clone, Debug)]
+pub enum Job {
+    Key { client: ClientId, index: usize },
+    Event { name: &'static str, payload: Value },
+    Reload { client: Option<ClientId> },
+}
+
+pub struct State {
+    pub config: Config,
+    pub server_name: String,
+    pub socket_path: PathBuf,
+    pub sessions: Vec<Session>,
+    pub panes: HashMap<PaneId, Pane>,
+    pub clients: BTreeMap<ClientId, Client>,
+    next_id: u32,
+    clock: u64,
+    /// Attach-protocol messages for connections.
+    pub outbox: Vec<(ConnId, ServerMsg)>,
+    /// Delayed API replies (`float_open` with `wait`).
+    pub api_replies: Vec<(ConnId, Value)>,
+    pub jobs: Vec<Job>,
+    /// Something visible changed; clients need a new frame.
+    pub dirty: bool,
+    /// Context for `krax.live` calls: the client a keybinding ran for.
+    pub ctx_client: Option<ClientId>,
+    /// Context for API calls made from inside a pane.
+    pub ctx_session: Option<SessionId>,
+    pub quit: bool,
+    pub had_session: bool,
+}
+
+impl State {
+    pub fn new(config: Config, server_name: String, socket_path: PathBuf) -> Self {
+        State {
+            config,
+            server_name,
+            socket_path,
+            sessions: Vec::new(),
+            panes: HashMap::new(),
+            clients: BTreeMap::new(),
+            next_id: 1,
+            clock: 0,
+            outbox: Vec::new(),
+            api_replies: Vec::new(),
+            jobs: Vec::new(),
+            dirty: true,
+            ctx_client: None,
+            ctx_session: None,
+            quit: false,
+            had_session: false,
+        }
+    }
+
+    pub fn next_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    // ------------------------------------------------------------ lookups
+
+    pub fn session(&self, id: SessionId) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.id == id)
+    }
+
+    pub fn session_mut(&mut self, id: SessionId) -> Option<&mut Session> {
+        self.sessions.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn session_by_name(&self, name: &str) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.name == name)
+    }
+
+    /// Most recently used session, optionally skipping one.
+    pub fn recent_session(&self, except: Option<SessionId>) -> Option<SessionId> {
+        self.sessions
+            .iter()
+            .filter(|s| Some(s.id) != except)
+            .max_by_key(|s| s.last_used)
+            .map(|s| s.id)
+    }
+
+    /// Where a pane lives: its session, and the tab index or float id.
+    pub fn locate(&self, pane: PaneId) -> Option<(SessionId, Loc)> {
+        for s in &self.sessions {
+            for (i, t) in s.tabs.iter().enumerate() {
+                if t.root.contains(pane) {
+                    return Some((s.id, Loc::Tab(i)));
+                }
+            }
+            for f in &s.floats {
+                if f.pane == pane {
+                    return Some((s.id, Loc::Float(f.id)));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn clients_of(&self, sid: SessionId) -> Vec<ClientId> {
+        self.clients
+            .values()
+            .filter(|c| c.session == sid)
+            .map(|c| c.id)
+            .collect()
+    }
+
+    /// The session a `krax.live` / API call without an explicit selector
+    /// means: the calling client's, the calling pane's, or the most recent.
+    pub fn ctx_session_id(&self) -> Option<SessionId> {
+        if let Some(c) = self.ctx_client.and_then(|c| self.clients.get(&c)) {
+            return Some(c.session);
+        }
+        if let Some(s) = self.ctx_session.filter(|s| self.session(*s).is_some()) {
+            return Some(s);
+        }
+        // The most recently active client's session, else the newest session.
+        if let Some(c) = self.clients.values().max_by_key(|c| c.last_used) {
+            return Some(c.session);
+        }
+        self.recent_session(None)
+    }
+
+    pub fn status_rows(&self) -> u16 {
+        u16::from(self.config.status.enabled)
+    }
+
+    /// Row where the pane area starts inside a client frame.
+    pub fn area_y(&self) -> u16 {
+        if self.config.status.enabled && self.config.status.position == StatusPosition::Top {
+            1
+        } else {
+            0
+        }
+    }
+
+    // ------------------------------------------------------------- panes
+
+    pub fn spawn_pane(
+        &mut self,
+        argv: Vec<String>,
+        cwd: Option<PathBuf>,
+        session_name: &str,
+        cols: u16,
+        rows: u16,
+    ) -> Result<PaneId, String> {
+        let id = self.next_id();
+        let cols = cols.max(2);
+        let rows = rows.max(1);
+        let socket = self.socket_path.to_string_lossy().into_owned();
+        let env = vec![
+            ("TERM".to_string(), self.config.term.clone()),
+            ("COLORTERM".to_string(), "truecolor".to_string()),
+            ("TERM_PROGRAM".to_string(), "krax".to_string()),
+            (
+                "TERM_PROGRAM_VERSION".to_string(),
+                env!("CARGO_PKG_VERSION").to_string(),
+            ),
+            (
+                "KRAX".to_string(),
+                format!("{socket},{}", std::process::id()),
+            ),
+            ("KRAX_SOCKET".to_string(), socket),
+            ("KRAX_SERVER".to_string(), self.server_name.clone()),
+            ("KRAX_SESSION".to_string(), session_name.to_string()),
+            ("KRAX_PANE".to_string(), id.to_string()),
+        ];
+        let cwd = cwd.filter(|p| p.is_dir());
+        let spec = SpawnSpec { argv, cwd, env };
+        let pty = Pty::spawn(&spec, cols, rows).map_err(|e| format!("spawn failed: {e}"))?;
+        let term = Term::new(cols, rows, self.config.scrollback)?;
+        let process = spec.argv[0].rsplit('/').next().unwrap_or("").to_string();
+        self.panes.insert(
+            id,
+            Pane {
+                pty,
+                term,
+                osc_cwd: None,
+                process,
+                exited: None,
+            },
+        );
+        Ok(id)
+    }
+
+    fn resize_pane(&mut self, id: PaneId, cols: u16, rows: u16) {
+        if let Some(p) = self.panes.get_mut(&id) {
+            let cols = cols.max(2);
+            let rows = rows.max(1);
+            if p.term.cols() != cols || p.term.rows() != rows {
+                p.term.resize(cols, rows);
+                p.pty.resize(cols, rows);
+            }
+        }
+    }
+
+    /// Feed bytes read from a pane's PTY into its terminal.
+    pub fn pane_output(&mut self, id: PaneId, bytes: &[u8]) {
+        let effects = {
+            let Some(p) = self.panes.get_mut(&id) else {
+                return;
+            };
+            p.term.write(bytes);
+            p.term.drain_effects()
+        };
+        let mut events = Vec::new();
+        for e in effects {
+            match e {
+                TermEffect::PtyWrite(b) => {
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        p.pty.write(&b);
+                    }
+                }
+                TermEffect::Title(t) => events.push(("title", json!({ "pane": id, "title": t }))),
+                TermEffect::Pwd(c) => {
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        p.osc_cwd = Some(c.clone());
+                    }
+                    events.push(("cwd", json!({ "pane": id, "cwd": c })));
+                }
+                TermEffect::Bell => {
+                    self.passthrough_for_pane(id, b"\x07");
+                    events.push(("bell", json!({ "pane": id })));
+                }
+                TermEffect::Clipboard(text) => {
+                    let seq = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
+                    self.passthrough_for_pane(id, seq.as_bytes());
+                }
+                TermEffect::Notify { title, body } => {
+                    let seq = format!(
+                        "\x1b]777;notify;{};{}\x07",
+                        strip_osc(&title),
+                        strip_osc(&body)
+                    );
+                    self.passthrough_for_pane(id, seq.as_bytes());
+                    let msg = if title.is_empty() {
+                        body
+                    } else {
+                        format!("{title}: {body}")
+                    };
+                    self.notify_pane_session(id, msg);
+                }
+            }
+        }
+        for (name, payload) in events {
+            self.jobs.push(Job::Event { name, payload });
+        }
+        self.dirty = true;
+    }
+
+    fn passthrough_for_pane(&mut self, pane: PaneId, bytes: &[u8]) {
+        let Some((sid, _)) = self.locate(pane) else {
+            return;
+        };
+        for c in self.clients.values_mut() {
+            if c.session == sid {
+                c.passthrough.extend_from_slice(bytes);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn notify_pane_session(&mut self, pane: PaneId, msg: String) {
+        if let Some((sid, _)) = self.locate(pane) {
+            for cid in self.clients_of(sid) {
+                self.set_message(cid, msg.clone());
+            }
+        }
+    }
+
+    pub fn set_message(&mut self, client: ClientId, msg: impl Into<String>) {
+        if let Some(c) = self.clients.get_mut(&client) {
+            c.message = Some((msg.into(), Instant::now()));
+            self.dirty = true;
+        }
+    }
+
+    /// A pane's child exited or its PTY closed.
+    pub fn pane_exited(&mut self, id: PaneId, code: i32) {
+        let Some((sid, loc)) = self.locate(id) else {
+            self.panes.remove(&id);
+            return;
+        };
+        self.jobs.push(Job::Event {
+            name: "pane_exit",
+            payload: json!({ "pane": id, "code": code }),
+        });
+        match loc {
+            Loc::Float(fid) => {
+                let keep_open = self
+                    .session(sid)
+                    .and_then(|s| s.floats.iter().find(|f| f.id == fid))
+                    .is_some_and(|f| !f.spec.close_on_exit && f.waiter.is_none());
+                if keep_open {
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        p.exited = Some(code);
+                        p.pty.mark_reaped();
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                self.remove_float(sid, fid, Some(code));
+            }
+            Loc::Tab(ti) => {
+                self.panes.remove(&id);
+                let Some(s) = self.session_mut(sid) else {
+                    return;
+                };
+                let tab = &mut s.tabs[ti];
+                if !tab.root.remove(id) {
+                    // Last pane of the tab.
+                    self.remove_tab(sid, ti);
+                } else {
+                    if tab.focused == id {
+                        tab.focused = tab
+                            .last_focused
+                            .filter(|p| tab.root.contains(*p))
+                            .unwrap_or_else(|| tab.root.panes()[0]);
+                    }
+                    tab.last_focused = None;
+                    tab.zoomed = false;
+                    self.relayout(sid);
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn remove_float(&mut self, sid: SessionId, fid: FloatId, code: Option<i32>) {
+        let Some(s) = self.session_mut(sid) else {
+            return;
+        };
+        let Some(i) = s.floats.iter().position(|f| f.id == fid) else {
+            return;
+        };
+        let f = s.floats.remove(i);
+        if s.float_focus == Some(fid) {
+            s.float_focus = None;
+        }
+        self.panes.remove(&f.pane);
+        if let Some(conn) = f.waiter {
+            self.api_replies
+                .push((conn, crate::proto::api_ok(vec![json!(code.unwrap_or(0))])));
+        }
+        self.dirty = true;
+    }
+
+    pub fn remove_tab(&mut self, sid: SessionId, ti: usize) {
+        let Some(s) = self.session_mut(sid) else {
+            return;
+        };
+        if ti >= s.tabs.len() {
+            return;
+        }
+        let tab = s.tabs.remove(ti);
+        let panes = tab.root.panes();
+        if s.tabs.is_empty() {
+            for p in panes {
+                self.panes.remove(&p);
+            }
+            self.remove_session(sid);
+            return;
+        }
+        if s.active >= ti && s.active > 0 {
+            s.active -= 1;
+        }
+        s.last_tab = None;
+        s.active = s.active.min(s.tabs.len() - 1);
+        for p in panes {
+            self.panes.remove(&p);
+        }
+        self.dirty = true;
+    }
+
+    /// Remove a session and everything in it; move its clients elsewhere.
+    pub fn remove_session(&mut self, sid: SessionId) {
+        let Some(i) = self.sessions.iter().position(|s| s.id == sid) else {
+            return;
+        };
+        let s = self.sessions.remove(i);
+        for t in &s.tabs {
+            for p in t.root.panes() {
+                self.panes.remove(&p);
+            }
+        }
+        for f in &s.floats {
+            self.panes.remove(&f.pane);
+            if let Some(conn) = f.waiter {
+                self.api_replies
+                    .push((conn, crate::proto::api_ok(vec![json!(129)])));
+            }
+        }
+        self.jobs.push(Job::Event {
+            name: "session_closed",
+            payload: json!({ "session": s.name }),
+        });
+        let next = self.recent_session(None);
+        for cid in self.clients_of(sid) {
+            match next {
+                Some(n) => self.switch_client(cid, n),
+                None => {
+                    let conn = self.clients[&cid].conn;
+                    self.outbox.push((
+                        conn,
+                        ServerMsg::Exit {
+                            message: format!("[exited from session {}]", s.name),
+                            code: 0,
+                        },
+                    ));
+                    self.clients.remove(&cid);
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    // ---------------------------------------------------------- sessions
+
+    pub fn unique_session_name(&self, base: &str) -> String {
+        if self.session_by_name(base).is_none() {
+            return base.to_string();
+        }
+        (2..)
+            .map(|n| format!("{base}-{n}"))
+            .find(|n| self.session_by_name(n).is_none())
+            .expect("an unused name exists")
+    }
+
+    pub fn new_session(
+        &mut self,
+        name: Option<String>,
+        cwd: Option<PathBuf>,
+        command: Option<Vec<String>>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<SessionId, String> {
+        let cwd = cwd
+            .filter(|p| p.is_dir())
+            .or_else(|| std::env::var("HOME").ok().map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let name = match name {
+            Some(n) => {
+                let n = crate::paths::sanitize_name(&n);
+                if self.session_by_name(&n).is_some() {
+                    return Err(format!("duplicate session: {n}"));
+                }
+                n
+            }
+            None => self.unique_session_name(&crate::paths::session_name_for_dir(&cwd)),
+        };
+        let rows = rows.saturating_sub(self.status_rows()).max(1);
+        let argv = command
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| self.config.shell_argv());
+        let pane = self.spawn_pane(argv, Some(cwd.clone()), &name, cols, rows)?;
+        let id = self.next_id();
+        let tab_id = self.next_id();
+        let now = self.tick();
+        let process = self.panes[&pane].process.clone();
+        self.sessions.push(Session {
+            id,
+            name: name.clone(),
+            cwd,
+            tabs: vec![Tab {
+                id: tab_id,
+                name: process,
+                auto_name: true,
+                root: Node::Leaf(pane),
+                focused: pane,
+                last_focused: None,
+                zoomed: false,
+            }],
+            active: 0,
+            last_tab: None,
+            floats: Vec::new(),
+            float_focus: None,
+            created: unix_now(),
+            last_used: now,
+            cols: cols.max(2),
+            rows,
+        });
+        self.had_session = true;
+        self.jobs.push(Job::Event {
+            name: "session_created",
+            payload: json!({ "session": name }),
+        });
+        self.dirty = true;
+        Ok(id)
+    }
+
+    pub fn rename_session(&mut self, sid: SessionId, name: &str) -> Result<String, String> {
+        let name = crate::paths::sanitize_name(name);
+        if self.sessions.iter().any(|s| s.name == name && s.id != sid) {
+            return Err(format!("duplicate session: {name}"));
+        }
+        let s = self.session_mut(sid).ok_or("no such session")?;
+        s.name = name.clone();
+        self.dirty = true;
+        Ok(name)
+    }
+
+    pub fn new_tab(&mut self, sid: SessionId, cwd: Option<PathBuf>) -> Result<(), String> {
+        let (name, cols, rows, scwd) = {
+            let s = self.session(sid).ok_or("no such session")?;
+            (s.name.clone(), s.cols, s.rows, s.cwd.clone())
+        };
+        let argv = self.config.shell_argv();
+        let pane = self.spawn_pane(argv, cwd.or(Some(scwd)), &name, cols, rows)?;
+        let tab_id = self.next_id();
+        let process = self.panes[&pane].process.clone();
+        let s = self.session_mut(sid).ok_or("no such session")?;
+        s.tabs.insert(
+            s.active + 1,
+            Tab {
+                id: tab_id,
+                name: process,
+                auto_name: true,
+                root: Node::Leaf(pane),
+                focused: pane,
+                last_focused: None,
+                zoomed: false,
+            },
+        );
+        s.last_tab = Some(s.active);
+        s.active += 1;
+        s.float_focus = None;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn select_tab(&mut self, sid: SessionId, index: usize) -> bool {
+        let Some(s) = self.session_mut(sid) else {
+            return false;
+        };
+        if index >= s.tabs.len() {
+            return false;
+        }
+        if index != s.active {
+            s.last_tab = Some(s.active);
+            s.active = index;
+        }
+        s.float_focus = None;
+        self.dirty = true;
+        true
+    }
+
+    /// Move a client to another session.
+    pub fn switch_client(&mut self, cid: ClientId, sid: SessionId) {
+        let now = self.tick();
+        let old = match self.clients.get_mut(&cid) {
+            Some(c) => {
+                let old = c.session;
+                c.session = sid;
+                c.mode = Mode::Normal;
+                c.last_used = now;
+                old
+            }
+            None => return,
+        };
+        if let Some(s) = self.session_mut(sid) {
+            s.last_used = now;
+        }
+        self.resize_session(old);
+        self.resize_session(sid);
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------------------ layout
+
+    /// Recompute a session's size from its attached clients and relayout.
+    pub fn resize_session(&mut self, sid: SessionId) {
+        let status = self.status_rows();
+        let sizes: Vec<(u16, u16)> = self
+            .clients
+            .values()
+            .filter(|c| c.session == sid)
+            .map(|c| (c.cols, c.rows.saturating_sub(status)))
+            .collect();
+        if let Some(s) = self.session_mut(sid)
+            && !sizes.is_empty()
+        {
+            s.cols = sizes.iter().map(|z| z.0).min().unwrap_or(80).max(2);
+            s.rows = sizes.iter().map(|z| z.1).min().unwrap_or(24).max(1);
+        }
+        self.relayout(sid);
+    }
+
+    /// Resize every pane of a session to its current rectangle.
+    pub fn relayout(&mut self, sid: SessionId) {
+        let Some(s) = self.session(sid) else { return };
+        let area = s.area();
+        let mut sizes: Vec<(PaneId, u16, u16)> = Vec::new();
+        for t in &s.tabs {
+            if t.zoomed {
+                sizes.push((t.focused, area.w, area.h));
+                for p in t.root.panes() {
+                    if p != t.focused {
+                        // Keep hidden panes at their unzoomed size.
+                        let (rects, _) = tab_rects(t, area, false);
+                        if let Some((_, r)) = rects.iter().find(|(id, _)| *id == p) {
+                            sizes.push((p, r.w, r.h));
+                        }
+                    }
+                }
+            } else {
+                let (rects, _) = tab_rects(t, area, false);
+                sizes.extend(rects.iter().map(|(id, r)| (*id, r.w, r.h)));
+            }
+        }
+        for f in &s.floats {
+            let r = float_rect(&f.spec, area);
+            sizes.push((f.pane, r.w.saturating_sub(2), r.h.saturating_sub(2)));
+        }
+        for (id, w, h) in sizes {
+            self.resize_pane(id, w, h);
+        }
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------------------ floats
+
+    /// Show, focus, hide or spawn a named float according to toggle rules.
+    pub fn float_toggle(
+        &mut self,
+        sid: SessionId,
+        name: &str,
+        mode: FloatOp,
+    ) -> Result<bool, String> {
+        let spec = match self.config.floats.get(name) {
+            Some(spec) => spec.clone(),
+            None => {
+                // Ad-hoc floats can be toggled by name too.
+                let s = self.session(sid).ok_or("no such session")?;
+                match s.floats.iter().find(|f| f.name == name) {
+                    Some(f) => f.spec.clone(),
+                    None => return Err(format!("no float named '{name}'")),
+                }
+            }
+        };
+        let cwd = self.float_cwd(sid, &spec);
+        let key = if spec.per_cwd {
+            cwd.as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let s = self.session_mut(sid).ok_or("no such session")?;
+        let found = s.floats.iter().position(|f| f.name == name && f.key == key);
+        match found {
+            Some(i) => {
+                let id = s.floats[i].id;
+                let visible = s.floats[i].visible;
+                let focused = s.float_focus == Some(id);
+                match mode {
+                    FloatOp::Hide => {
+                        s.floats[i].visible = false;
+                        if focused {
+                            s.float_focus = None;
+                        }
+                    }
+                    FloatOp::Toggle if visible && focused => {
+                        s.floats[i].visible = false;
+                        s.float_focus = None;
+                    }
+                    FloatOp::Toggle | FloatOp::Show => {
+                        // Only one instance of a named float is visible at a time.
+                        for f in s.floats.iter_mut() {
+                            if f.name == name && f.id != id {
+                                f.visible = false;
+                            }
+                        }
+                        let mut f = s.floats.remove(i);
+                        f.visible = true;
+                        s.floats.push(f);
+                        s.float_focus = Some(id);
+                    }
+                }
+                let shown = s.floats.iter().any(|f| f.id == id && f.visible);
+                self.jobs.push(Job::Event {
+                    name: if shown { "float_show" } else { "float_hide" },
+                    payload: json!({ "float": name }),
+                });
+                self.dirty = true;
+                Ok(shown)
+            }
+            None => {
+                if mode == FloatOp::Hide {
+                    return Ok(false);
+                }
+                self.open_float(sid, name.to_string(), key, spec, cwd, None)?;
+                Ok(true)
+            }
+        }
+    }
+
+    pub fn float_cwd(&self, sid: SessionId, spec: &FloatSpec) -> Option<PathBuf> {
+        let s = self.session(sid)?;
+        match &spec.cwd {
+            FloatCwd::Pane => {
+                // The tiled pane's directory, even when a float has focus.
+                let pane = s.tab().focused;
+                self.panes
+                    .get(&pane)
+                    .and_then(|p| p.cwd())
+                    .or(Some(s.cwd.clone()))
+            }
+            FloatCwd::Session => Some(s.cwd.clone()),
+            FloatCwd::Path(p) => Some(PathBuf::from(expand_home(p))),
+        }
+    }
+
+    pub fn open_float(
+        &mut self,
+        sid: SessionId,
+        name: String,
+        key: String,
+        spec: FloatSpec,
+        cwd: Option<PathBuf>,
+        waiter: Option<ConnId>,
+    ) -> Result<FloatId, String> {
+        let (sname, area) = {
+            let s = self.session(sid).ok_or("no such session")?;
+            (s.name.clone(), s.area())
+        };
+        let r = float_rect(&spec, area);
+        let argv = spec
+            .command
+            .clone()
+            .unwrap_or_else(|| self.config.shell_argv());
+        let pane = self.spawn_pane(
+            argv,
+            cwd,
+            &sname,
+            r.w.saturating_sub(2),
+            r.h.saturating_sub(2),
+        )?;
+        let id = self.next_id();
+        let title = spec.title.clone().unwrap_or_else(|| name.clone());
+        let s = self.session_mut(sid).ok_or("no such session")?;
+        for f in s.floats.iter_mut() {
+            if f.name == name {
+                f.visible = false;
+            }
+        }
+        s.floats.push(Float {
+            id,
+            name: name.clone(),
+            key,
+            pane,
+            visible: true,
+            spec,
+            title,
+            waiter,
+        });
+        s.float_focus = Some(id);
+        self.jobs.push(Job::Event {
+            name: "float_show",
+            payload: json!({ "float": name }),
+        });
+        self.dirty = true;
+        Ok(id)
+    }
+
+    pub fn hide_all_floats(&mut self, sid: SessionId) {
+        if let Some(s) = self.session_mut(sid) {
+            for f in s.floats.iter_mut() {
+                f.visible = false;
+            }
+            s.float_focus = None;
+        }
+        self.dirty = true;
+    }
+
+    /// Refresh tab auto-names and process names (status tick).
+    pub fn refresh_names(&mut self) {
+        let mut changed = false;
+        for p in self.panes.values_mut() {
+            if let Some(name) = p.pty.foreground_name()
+                && name != p.process
+            {
+                p.process = name;
+                changed = true;
+            }
+        }
+        for s in self.sessions.iter_mut() {
+            for t in s.tabs.iter_mut() {
+                if t.auto_name
+                    && let Some(p) = self.panes.get(&t.focused)
+                    && t.name != p.process
+                {
+                    t.name = p.process.clone();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.dirty = true;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loc {
+    Tab(usize),
+    Float(FloatId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatOp {
+    Toggle,
+    Show,
+    Hide,
+}
+
+/// Pane rectangles and separators for a tab (zoom shows only the focused pane).
+pub fn tab_rects(t: &Tab, area: Rect, honour_zoom: bool) -> (Vec<(PaneId, Rect)>, Vec<Sep>) {
+    if honour_zoom && t.zoomed {
+        return (vec![(t.focused, area)], Vec::new());
+    }
+    let mut panes = Vec::new();
+    let mut seps = Vec::new();
+    t.root.layout(area, &mut panes, &mut seps);
+    (panes, seps)
+}
+
+/// A float's outer rectangle (border included) inside the session area.
+pub fn float_rect(spec: &FloatSpec, area: Rect) -> Rect {
+    let w = ((area.w as u32 * spec.width.clamp(10, 100) as u32) / 100) as u16;
+    let h = ((area.h as u32 * spec.height.clamp(10, 100) as u32) / 100) as u16;
+    let w = w.clamp(area.w.min(8), area.w);
+    let h = h.clamp(area.h.min(4), area.h);
+    let free_x = area.w - w;
+    let free_y = area.h - h;
+    let x = match spec.x {
+        Some(p) => (free_x as u32 * p.min(100) as u32 / 100) as u16,
+        None => free_x / 2,
+    };
+    let y = match spec.y {
+        Some(p) => (free_y as u32 * p.min(100) as u32 / 100) as u16,
+        None => free_y / 2,
+    };
+    Rect::new(area.x + x, area.y + y, w, h)
+}
+
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn expand_home(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return format!("{home}/{rest}");
+    }
+    p.to_string()
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_osc(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control() && *c != ';').collect()
+}
+
+pub fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_known_vectors() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"hello world"), "aGVsbG8gd29ybGQ=");
+    }
+
+    #[test]
+    fn float_rect_is_centered_and_clamped() {
+        let spec = FloatSpec {
+            width: 50,
+            height: 50,
+            ..Default::default()
+        };
+        let r = float_rect(&spec, Rect::new(0, 0, 100, 40));
+        assert_eq!(r, Rect::new(25, 10, 50, 20));
+        let spec = FloatSpec {
+            width: 100,
+            height: 100,
+            x: Some(0),
+            y: Some(100),
+            ..Default::default()
+        };
+        let r = float_rect(&spec, Rect::new(0, 0, 10, 5));
+        assert_eq!(r, Rect::new(0, 0, 10, 5));
+    }
+
+    #[test]
+    fn osc7_cwd_is_decoded() {
+        assert_eq!(percent_decode("/tmp/a%20b"), "/tmp/a b");
+    }
+}

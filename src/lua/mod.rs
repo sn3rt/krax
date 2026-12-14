@@ -1,0 +1,842 @@
+//! The embedded Lua 5.4 host.
+//!
+//! Registration style (see the `lua-config-api` conventions shared with forn):
+//! - `package.loaded.krax` is parked before `init.lua` runs;
+//! - settings are assigned onto `krax.*`, a missing key means "unset";
+//! - behaviour is registered: keyed `krax.keys[chord]`, `krax.floats[name]`,
+//!   repeatable `krax.on.<event>(fn)`;
+//! - `init.lua` returns nothing; a raise while loading it is fatal and names
+//!   file and line; plugin and handler raises are reported and survived;
+//! - plugins come from a neovim-style runtimepath, loaded as text only.
+
+pub mod runtimepath;
+
+use std::cell::RefCell;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use mlua::chunk::ChunkMode;
+use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, UserData, UserDataMethods, Value};
+use serde_json::Value as Json;
+
+use crate::config::{Action, Binding, Config, FloatCwd, FloatSpec, StatusPosition};
+use crate::keys::Chord;
+use crate::server::api::REMOTE_VERBS;
+use crate::server::grid::{Color, Style, attr};
+use crate::server::state::{ClientId, Segment, State};
+use runtimepath::{RuntimePath, default_builtin_runtime, default_config_dir};
+
+const PRELUDE: &str = include_str!("prelude.lua");
+
+/// Top-level keys a config may set on `krax` (anything else draws a warning).
+const KNOWN_KEYS: &[&str] = &[
+    "shell",
+    "term",
+    "scrollback",
+    "mouse",
+    "border",
+    "status",
+    "keys",
+    "floats",
+    "on",
+    "action",
+    "live",
+    "fs",
+    "stream",
+];
+
+pub struct LuaHost {
+    lua: Lua,
+    state: Rc<RefCell<State>>,
+    pub config_path: Option<PathBuf>,
+    pub no_plugins: bool,
+    /// Non-fatal problems found while loading (bad chords, unknown keys).
+    pub warnings: Vec<String>,
+}
+
+fn lua_err(e: mlua::Error) -> String {
+    e.to_string()
+}
+
+impl LuaHost {
+    /// Load `explicit` (or `~/.config/krax/init.lua` when present) plus
+    /// runtimepath plugins, and resolve the result into a [`Config`].
+    pub fn load(
+        state: Rc<RefCell<State>>,
+        explicit: Option<&Path>,
+        no_plugins: bool,
+        socket_path: Option<&Path>,
+    ) -> Result<(LuaHost, Config), String> {
+        let (config_dir, config_path) = match explicit {
+            Some(p) => {
+                let dir = p
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(default_config_dir);
+                (dir, Some(p.to_path_buf()))
+            }
+            None => {
+                let dir = default_config_dir();
+                let init = dir.join("init.lua");
+                let path = init.is_file().then_some(init);
+                (dir, path)
+            }
+        };
+
+        let lua = Lua::new();
+        let rtp = RuntimePath::discover(&config_dir, default_builtin_runtime().as_deref());
+        let extra = rtp.lua_package_path();
+        if !extra.is_empty() {
+            let package: Table = lua.globals().get("package").map_err(lua_err)?;
+            let current: String = package.get("path").unwrap_or_default();
+            package
+                .set(
+                    "path",
+                    if current.is_empty() {
+                        extra
+                    } else {
+                        format!("{extra};{current}")
+                    },
+                )
+                .map_err(lua_err)?;
+        }
+
+        build_module(&lua, &state, socket_path).map_err(lua_err)?;
+
+        if let Some(path) = &config_path {
+            let src = fs::read_to_string(path)
+                .map_err(|e| format!("cannot read config '{}': {e}", path.display()))?;
+            lua.load(&src)
+                .set_name(format!("@{}", path.display()))
+                .set_mode(ChunkMode::Text)
+                .exec()
+                .map_err(|e| format!("config error in {}:\n{e}", path.display()))?;
+        }
+
+        let mut warnings = Vec::new();
+        if !no_plugins {
+            for plugin in rtp.plugin_files() {
+                let result = fs::read_to_string(&plugin)
+                    .map_err(|e| e.to_string())
+                    .and_then(|src| {
+                        lua.load(&src)
+                            .set_name(format!("@{}", plugin.display()))
+                            .set_mode(ChunkMode::Text)
+                            .exec()
+                            .map_err(lua_err)
+                    });
+                if let Err(e) = result {
+                    warnings.push(format!("plugin {} failed: {e}", plugin.display()));
+                }
+            }
+        }
+
+        let config = read_config(&lua, &mut warnings).map_err(|e| format!("config error: {e}"))?;
+        for w in &warnings {
+            eprintln!("krax: {w}");
+        }
+        Ok((
+            LuaHost {
+                lua,
+                state,
+                config_path,
+                no_plugins,
+                warnings,
+            },
+            config,
+        ))
+    }
+
+    /// Build a fresh VM from the same files (reload never doubles handlers).
+    pub fn reload(&self, socket_path: Option<&Path>) -> Result<(LuaHost, Config), String> {
+        LuaHost::load(
+            Rc::clone(&self.state),
+            self.config_path.as_deref(),
+            self.no_plugins,
+            socket_path,
+        )
+    }
+
+    fn krax(&self) -> mlua::Result<Table> {
+        let package: Table = self.lua.globals().get("package")?;
+        let loaded: Table = package.get("loaded")?;
+        loaded.get("krax")
+    }
+
+    fn live(&self) -> mlua::Result<Table> {
+        self.krax()?.get("live")
+    }
+
+    fn with_client<R>(&self, cid: Option<ClientId>, f: impl FnOnce() -> R) -> R {
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.ctx_client = cid;
+        }
+        let r = f();
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.ctx_client = None;
+        }
+        r
+    }
+
+    /// Run the Lua function bound to a key for `client`.
+    pub fn run_key(&self, client: ClientId, index: usize) {
+        let result = self.with_client(Some(client), || -> mlua::Result<()> {
+            let callbacks: Table = self.krax()?.get("_callbacks")?;
+            let f: Function = callbacks.get(index)?;
+            f.call::<()>(self.live()?)
+        });
+        if let Err(e) = result
+            && let Ok(mut st) = self.state.try_borrow_mut()
+        {
+            st.set_message(client, format!("lua: {}", first_line(&e.to_string())));
+        }
+    }
+
+    /// Call every handler registered for `event`, in order; a raise is
+    /// reported and the rest still run.
+    pub fn fire(&self, event: &str, payload: &Json) {
+        let handlers: Option<Table> = self
+            .krax()
+            .and_then(|k| k.get::<Table>("_handlers"))
+            .and_then(|h| h.get::<Option<Table>>(event))
+            .ok()
+            .flatten();
+        let Some(handlers) = handlers else { return };
+        if handlers.raw_len() == 0 {
+            return;
+        }
+        let Ok(ev) = self.lua.to_value(payload) else {
+            return;
+        };
+        for (i, f) in handlers.sequence_values::<Function>().flatten().enumerate() {
+            if let Err(e) = f.call::<()>(ev.clone()) {
+                eprintln!("krax: on.{event} handler #{} failed: {e}", i + 1);
+            }
+        }
+    }
+
+    /// Call `krax.status.left` / `right` for a client.
+    pub fn render_status(&self, client: ClientId) -> (Option<Vec<Segment>>, Option<Vec<Segment>>) {
+        let base = self
+            .state
+            .try_borrow()
+            .map(|s| s.config.status.style)
+            .unwrap_or_default();
+        self.with_client(Some(client), || {
+            let Ok(status) = self.krax().and_then(|k| k.get::<Table>("status")) else {
+                return (None, None);
+            };
+            let call = |name: &str| -> Option<Vec<Segment>> {
+                let f: Function = status.get(name).ok()?;
+                let live = self.live().ok()?;
+                match f.call::<Value>(live) {
+                    Ok(v) => Some(segments(v, base)),
+                    Err(e) => Some(vec![Segment {
+                        text: format!(" status.{name}: {} ", first_line(&e.to_string())),
+                        style: base,
+                    }]),
+                }
+            };
+            (call("left"), call("right"))
+        })
+    }
+
+    /// Dispatch a socket API call into `krax.live[verb]`.
+    pub fn call_live(&self, verb: &str, args: &[Json]) -> Result<Vec<Json>, String> {
+        let live = self.live().map_err(lua_err)?;
+        let f: Function = match live.get::<Value>(verb).map_err(lua_err)? {
+            Value::Function(f) => f,
+            _ => return Err(format!("no such call: {verb}")),
+        };
+        let mut lua_args = MultiValue::new();
+        for a in args {
+            lua_args.push_back(self.lua.to_value(a).map_err(lua_err)?);
+        }
+        let out: MultiValue = f.call(lua_args).map_err(|e| first_line(&e.to_string()))?;
+        out.into_iter()
+            .map(|v| lua_to_json(&self.lua, v))
+            .collect::<Result<Vec<_>, _>>()
+    }
+}
+
+fn first_line(s: &str) -> String {
+    s.lines().next().unwrap_or("").to_string()
+}
+
+fn lua_to_json(lua: &Lua, v: Value) -> Result<Json, String> {
+    match v {
+        Value::Nil => Ok(Json::Null),
+        Value::Function(_) | Value::Thread(_) | Value::UserData(_) | Value::LightUserData(_) => {
+            Err("cannot send a function or userdata".into())
+        }
+        other => {
+            let j: Json = lua.from_value(other).map_err(lua_err)?;
+            crate::proto::check_json_depth(&j, 0)?;
+            Ok(j)
+        }
+    }
+}
+
+/// A status render function returns a string or a list of
+/// `{ text = "...", fg = "...", bg = "...", bold = true }` segments.
+fn segments(v: Value, base: Style) -> Vec<Segment> {
+    match v {
+        Value::String(s) => vec![Segment {
+            text: s.to_string_lossy(),
+            style: base,
+        }],
+        Value::Table(t) => t
+            .sequence_values::<Value>()
+            .flatten()
+            .flat_map(|item| match item {
+                Value::String(s) => vec![Segment {
+                    text: s.to_string_lossy(),
+                    style: base,
+                }],
+                Value::Table(seg) => {
+                    let text: String = seg.get("text").unwrap_or_default();
+                    let style = style_from_table(&seg, base);
+                    vec![Segment { text, style }]
+                }
+                _ => Vec::new(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn style_from_table(t: &Table, base: Style) -> Style {
+    let mut st = base;
+    if let Ok(Some(fg)) = t.get::<Option<String>>("fg")
+        && let Some(c) = Color::parse(&fg)
+    {
+        st.fg = c;
+    }
+    if let Ok(Some(bg)) = t.get::<Option<String>>("bg")
+        && let Some(c) = Color::parse(&bg)
+    {
+        st.bg = c;
+    }
+    let flag = |name: &str, bit: u16, st: &mut Style| match t.get::<Option<bool>>(name) {
+        Ok(Some(true)) => st.attrs |= bit,
+        Ok(Some(false)) => st.attrs &= !bit,
+        _ => {}
+    };
+    flag("bold", attr::BOLD, &mut st);
+    flag("italic", attr::ITALIC, &mut st);
+    flag("dim", attr::FAINT, &mut st);
+    flag("reverse", attr::INVERSE, &mut st);
+    if let Ok(Some(true)) = t.get::<Option<bool>>("underline") {
+        st.attrs |= 1 << attr::UNDERLINE_SHIFT;
+    }
+    st
+}
+
+/// `socket_path` is the server's own socket when this VM runs inside the
+/// server: the client stub refuses to dial it from the event loop.
+fn build_module(
+    lua: &Lua,
+    state: &Rc<RefCell<State>>,
+    socket_path: Option<&Path>,
+) -> mlua::Result<()> {
+    let krax = lua.create_table()?;
+    let native = lua.create_table()?;
+    native.set("verbs", REMOTE_VERBS.to_vec())?;
+    let st = Rc::clone(state);
+    native.set(
+        "call",
+        lua.create_function(move |lua, (verb, rest): (String, MultiValue)| {
+            let mut args = Vec::new();
+            for v in rest {
+                args.push(lua_to_json(lua, v).map_err(mlua::Error::runtime)?);
+            }
+            let result = {
+                let mut s = st
+                    .try_borrow_mut()
+                    .map_err(|_| mlua::Error::runtime("krax state is busy (re-entrant call)"))?;
+                s.live(&verb, &args)
+            };
+            match result {
+                Ok(values) => {
+                    let mut out = MultiValue::new();
+                    for v in values {
+                        out.push_back(lua.to_value(&v)?);
+                    }
+                    Ok(out)
+                }
+                Err(e) => Err(mlua::Error::runtime(e)),
+            }
+        })?,
+    )?;
+
+    lua.load(PRELUDE)
+        .set_name("@krax/prelude.lua")
+        .set_mode(ChunkMode::Text)
+        .call::<()>((krax.clone(), native))?;
+
+    krax.set("stream", build_stream_table(lua)?)?;
+    krax.set("fs", build_fs_table(lua)?)?;
+    if let Some(p) = socket_path {
+        krax.set("_socket_path", p.to_string_lossy().as_ref())?;
+    }
+    krax.set("_VERSION", env!("CARGO_PKG_VERSION"))?;
+
+    let package: Table = lua.globals().get("package")?;
+    let loaded: Table = package.get("loaded")?;
+    loaded.set("krax", krax.clone())?;
+    // A global too, so the plain-Lua client stub finds its host primitives.
+    lua.globals().set("krax", krax)?;
+    Ok(())
+}
+
+/// Resolve settings and registrations off the module table.
+fn read_config(lua: &Lua, warnings: &mut Vec<String>) -> Result<Config, String> {
+    let package: Table = lua.globals().get("package").map_err(lua_err)?;
+    let loaded: Table = package.get("loaded").map_err(lua_err)?;
+    let krax: Table = loaded.get("krax").map_err(lua_err)?;
+    let mut cfg = Config::default();
+
+    for pair in krax.pairs::<Value, Value>() {
+        let Ok((Value::String(k), v)) = pair else {
+            continue;
+        };
+        let k = k.to_string_lossy();
+        if !k.starts_with('_')
+            && !KNOWN_KEYS.contains(&k.as_str())
+            && !matches!(v, Value::Function(_))
+        {
+            warnings.push(format!("unknown setting krax.{k} (ignored)"));
+        }
+    }
+
+    if let Some(sh) = krax.get::<Option<String>>("shell").map_err(lua_err)? {
+        cfg.shell = Some(sh);
+    }
+    if let Some(term) = krax.get::<Option<String>>("term").map_err(lua_err)? {
+        cfg.term = term;
+    }
+    if let Some(n) = krax.get::<Option<i64>>("scrollback").map_err(lua_err)? {
+        cfg.scrollback = n.clamp(0, 1_000_000) as usize;
+    }
+    if let Some(m) = krax.get::<Option<bool>>("mouse").map_err(lua_err)? {
+        cfg.mouse = m;
+    }
+
+    if let Some(border) = krax.get::<Option<Table>>("border").map_err(lua_err)? {
+        if let Some(c) = color_field(&border, "active", warnings) {
+            cfg.border.active = c;
+        }
+        if let Some(c) = color_field(&border, "inactive", warnings) {
+            cfg.border.inactive = c;
+        }
+    }
+
+    if let Some(status) = krax.get::<Option<Table>>("status").map_err(lua_err)? {
+        let sc = &mut cfg.status;
+        if let Ok(Some(e)) = status.get::<Option<bool>>("enabled") {
+            sc.enabled = e;
+        }
+        match status.get::<Option<String>>("position") {
+            Ok(Some(p)) if p == "top" => sc.position = StatusPosition::Top,
+            Ok(Some(p)) if p == "bottom" => sc.position = StatusPosition::Bottom,
+            Ok(Some(p)) => warnings.push(format!(
+                "status.position must be 'top' or 'bottom', not '{p}'"
+            )),
+            _ => {}
+        }
+        if let Ok(Some(ms)) = status.get::<Option<u64>>("interval_ms") {
+            sc.interval_ms = ms.clamp(100, 60_000);
+        }
+        for (key, slot) in [
+            ("style", &mut sc.style),
+            ("session", &mut sc.session_style),
+            ("tab", &mut sc.tab_style),
+            ("active_tab", &mut sc.active_tab_style),
+            ("mode", &mut sc.mode_style),
+        ] {
+            if let Ok(Some(t)) = status.get::<Option<Table>>(key) {
+                *slot = style_from_table(&t, *slot);
+            }
+        }
+        sc.has_left = matches!(status.get::<Value>("left"), Ok(Value::Function(_)));
+        sc.has_right = matches!(status.get::<Value>("right"), Ok(Value::Function(_)));
+    }
+
+    // Keys: keyed registration over the defaults.
+    let callbacks: Table = krax.get("_callbacks").map_err(lua_err)?;
+    if let Some(keys) = krax.get::<Option<Table>>("keys").map_err(lua_err)? {
+        let mut entries: Vec<(String, Value)> = Vec::new();
+        for pair in keys.pairs::<String, Value>() {
+            match pair {
+                Ok(kv) => entries.push(kv),
+                Err(e) => warnings.push(format!("krax.keys: {e}")),
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (spec, v) in entries {
+            let chord = match Chord::parse(&spec) {
+                Ok(c) => c,
+                Err(e) => {
+                    warnings.push(format!("krax.keys[\"{spec}\"]: {e}"));
+                    continue;
+                }
+            };
+            match v {
+                Value::Boolean(false) | Value::Nil => {
+                    cfg.keys.remove(&chord);
+                }
+                Value::Function(f) => {
+                    callbacks.push(f).map_err(lua_err)?;
+                    cfg.keys.insert(chord, Binding::Lua(callbacks.raw_len()));
+                }
+                Value::Table(t) => match action_from_table(&t) {
+                    Ok(a) => {
+                        cfg.keys.insert(chord, Binding::Action(a));
+                    }
+                    Err(e) => warnings.push(format!("krax.keys[\"{spec}\"]: {e}")),
+                },
+                other => warnings.push(format!(
+                    "krax.keys[\"{spec}\"]: expected an action, a function or false, got {}",
+                    other.type_name()
+                )),
+            }
+        }
+    }
+
+    // Floats: keyed by name over the defaults.
+    if let Some(floats) = krax.get::<Option<Table>>("floats").map_err(lua_err)? {
+        for pair in floats.pairs::<String, Value>() {
+            let Ok((name, v)) = pair else { continue };
+            match v {
+                Value::Boolean(false) | Value::Nil => {
+                    cfg.floats.remove(&name);
+                }
+                Value::Table(t) => match float_from_table(&t) {
+                    Ok(spec) => {
+                        cfg.floats.insert(name, spec);
+                    }
+                    Err(e) => warnings.push(format!("krax.floats.{name}: {e}")),
+                },
+                other => warnings.push(format!(
+                    "krax.floats.{name}: expected a table, got {}",
+                    other.type_name()
+                )),
+            }
+        }
+    }
+    Ok(cfg)
+}
+
+fn color_field(t: &Table, key: &str, warnings: &mut Vec<String>) -> Option<Color> {
+    let v: Option<String> = t.get(key).ok().flatten();
+    let s = v?;
+    match Color::parse(&s) {
+        Some(c) => Some(c),
+        None => {
+            warnings.push(format!("bad color '{s}' for {key}"));
+            None
+        }
+    }
+}
+
+fn action_from_table(t: &Table) -> Result<Action, String> {
+    let name: String = t
+        .get::<Option<String>>("__krax_action")
+        .ok()
+        .flatten()
+        .ok_or("not an action (use krax.action.*)")?;
+    let arg = ["dir", "name", "text"]
+        .iter()
+        .find_map(|k| t.get::<Option<String>>(*k).ok().flatten());
+    let num = ["amount", "index"]
+        .iter()
+        .find_map(|k| t.get::<Option<i64>>(*k).ok().flatten());
+    Action::from_parts(&name, arg.as_deref(), num)
+}
+
+fn float_from_table(t: &Table) -> Result<FloatSpec, String> {
+    let mut spec = FloatSpec::default();
+    match t.get::<Value>("command").map_err(lua_err)? {
+        Value::Nil => {}
+        Value::String(s) => {
+            spec.command = Some(vec!["/bin/sh".into(), "-c".into(), s.to_string_lossy()]);
+        }
+        Value::Table(list) => {
+            let argv: Vec<String> = list
+                .sequence_values::<String>()
+                .collect::<Result<_, _>>()
+                .map_err(lua_err)?;
+            if argv.is_empty() {
+                return Err("command list is empty".into());
+            }
+            spec.command = Some(argv);
+        }
+        other => {
+            return Err(format!(
+                "command must be a string or a list, got {}",
+                other.type_name()
+            ));
+        }
+    }
+    if let Some(cwd) = t.get::<Option<String>>("cwd").map_err(lua_err)? {
+        spec.cwd = match cwd.as_str() {
+            "pane" => FloatCwd::Pane,
+            "session" => FloatCwd::Session,
+            path => FloatCwd::Path(path.to_string()),
+        };
+    }
+    let pct = |key: &str| -> Result<Option<u16>, String> {
+        Ok(t.get::<Option<f64>>(key)
+            .map_err(lua_err)?
+            .map(|v| v.clamp(0.0, 100.0) as u16))
+    };
+    if let Some(w) = pct("width")? {
+        spec.width = w.max(10);
+    }
+    if let Some(h) = pct("height")? {
+        spec.height = h.max(10);
+    }
+    spec.x = pct("x")?;
+    spec.y = pct("y")?;
+    spec.title = t.get::<Option<String>>("title").map_err(lua_err)?;
+    if let Some(p) = t.get::<Option<bool>>("per_cwd").map_err(lua_err)? {
+        spec.per_cwd = p;
+    }
+    if let Some(c) = t.get::<Option<bool>>("close_on_exit").map_err(lua_err)? {
+        spec.close_on_exit = c;
+    }
+    Ok(spec)
+}
+
+// ------------------------------------------------------- host primitives
+
+struct StreamHandle(RefCell<Option<UnixStream>>);
+
+impl UserData for StreamHandle {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("send", |_, this, bytes: mlua::LuaString| {
+            let mut guard = this.0.borrow_mut();
+            let Some(stream) = guard.as_mut() else {
+                return Ok((false, Some("stream closed".to_string())));
+            };
+            match stream
+                .write_all(&bytes.as_bytes())
+                .and_then(|_| stream.flush())
+            {
+                Ok(()) => Ok((true, None)),
+                Err(e) => Ok((false, Some(e.to_string()))),
+            }
+        });
+        methods.add_method("recv", |lua, this, n: usize| {
+            let mut guard = this.0.borrow_mut();
+            let Some(stream) = guard.as_mut() else {
+                return Ok((Value::Nil, Some("stream closed".to_string())));
+            };
+            let mut buf = vec![0u8; n.clamp(1, 1024 * 1024)];
+            match stream.read(&mut buf) {
+                Ok(read) => Ok((Value::String(lua.create_string(&buf[..read])?), None)),
+                Err(e) => Ok((Value::Nil, Some(e.to_string()))),
+            }
+        });
+        methods.add_method("close", |_, this, ()| {
+            *this.0.borrow_mut() = None;
+            Ok(true)
+        });
+    }
+}
+
+fn build_stream_table(lua: &Lua) -> mlua::Result<Table> {
+    let stream = lua.create_table()?;
+    stream.set(
+        "connect",
+        lua.create_function(|lua, (path, timeout_ms): (String, Option<u64>)| {
+            let timeout = Duration::from_millis(timeout_ms.unwrap_or(1000).clamp(10, 30_000));
+            match UnixStream::connect(&path) {
+                Ok(s) => {
+                    let _ = s.set_read_timeout(Some(timeout));
+                    let _ = s.set_write_timeout(Some(timeout));
+                    let ud = lua.create_userdata(StreamHandle(RefCell::new(Some(s))))?;
+                    Ok((Value::UserData(ud), Value::Nil))
+                }
+                Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e.to_string())?))),
+            }
+        })?,
+    )?;
+    Ok(stream)
+}
+
+fn build_fs_table(lua: &Lua) -> mlua::Result<Table> {
+    let tbl = lua.create_table()?;
+    tbl.set(
+        "ls",
+        lua.create_function(|lua, dir: String| {
+            let out = lua.create_table()?;
+            if let Ok(rd) = fs::read_dir(dir) {
+                let mut names: Vec<String> = rd
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                for (i, name) in names.into_iter().enumerate() {
+                    out.raw_set(i + 1, name)?;
+                }
+            }
+            Ok(out)
+        })?,
+    )?;
+    tbl.set(
+        "read",
+        lua.create_function(|lua, path: String| match fs::read_to_string(path) {
+            Ok(s) => Ok(Value::String(lua.create_string(s)?)),
+            Err(_) => Ok(Value::Nil),
+        })?,
+    )?;
+    Ok(tbl)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::Chord;
+    use crate::server::layout::Dir;
+
+    fn host_with(src: &str) -> Result<(LuaHost, Config), String> {
+        let dir = std::env::temp_dir().join(format!(
+            "krax-lua-test-{}-{}",
+            std::process::id(),
+            src.len() ^ (src.as_ptr() as usize)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("init.lua");
+        fs::write(&path, src).unwrap();
+        let state = Rc::new(RefCell::new(State::new(
+            Config::default(),
+            "test".into(),
+            PathBuf::from("/nonexistent.sock"),
+        )));
+        let r = LuaHost::load(state, Some(&path), true, None);
+        let _ = fs::remove_dir_all(&dir);
+        r
+    }
+
+    #[test]
+    fn unmentioned_settings_keep_their_defaults() {
+        let (_, cfg) = host_with("local krax = require('krax')\nkrax.mouse = false").unwrap();
+        assert!(!cfg.mouse);
+        assert_eq!(cfg.scrollback, Config::default().scrollback);
+        assert_eq!(cfg.term, "xterm-256color");
+    }
+
+    #[test]
+    fn keys_are_keyed_and_false_unbinds_a_default() {
+        let (_, cfg) = host_with(
+            r#"
+            local krax = require("krax")
+            krax.keys["alt+q"] = false
+            krax.keys["alt+H"] = krax.action.focus("right")
+            krax.keys["alt+p"] = function(ctx) end
+            "#,
+        )
+        .unwrap();
+        assert!(!cfg.keys.contains_key(&Chord::parse("alt+q").unwrap()));
+        assert_eq!(
+            cfg.keys.get(&Chord::parse("alt+shift+h").unwrap()),
+            Some(&Binding::Action(Action::Focus(Dir::Right)))
+        );
+        assert_eq!(
+            cfg.keys.get(&Chord::parse("alt+p").unwrap()),
+            Some(&Binding::Lua(1))
+        );
+    }
+
+    #[test]
+    fn a_load_time_raise_is_fatal_and_names_file_and_line() {
+        let err = match host_with("local krax = require('krax')\n\nerror('boom')") {
+            Err(e) => e,
+            Ok(_) => panic!("expected an error"),
+        };
+        assert!(err.contains("init.lua:3"), "{err}");
+        assert!(err.contains("boom"));
+    }
+
+    #[test]
+    fn unknown_events_raise_at_load() {
+        let err = match host_with("require('krax').on.nope(function() end)") {
+            Err(e) => e,
+            Ok(_) => panic!("expected an error"),
+        };
+        assert!(err.contains("unknown event 'nope'"), "{err}");
+    }
+
+    #[test]
+    fn a_raising_handler_does_not_stop_the_others() {
+        let (host, _) = host_with(
+            r#"
+            local krax = require("krax")
+            ran = {}
+            krax.on.bell(function() error("first fails") end)
+            krax.on.bell(function(ev) table.insert(ran, ev.pane) end)
+            "#,
+        )
+        .unwrap();
+        host.fire("bell", &serde_json::json!({ "pane": 7 }));
+        let ran: Table = host.lua.globals().get("ran").unwrap();
+        assert_eq!(ran.get::<i64>(1).unwrap(), 7);
+    }
+
+    #[test]
+    fn floats_parse_and_can_be_removed() {
+        let (_, cfg) = host_with(
+            r#"
+            local krax = require("krax")
+            krax.floats.yazi = { command = "yazi", per_cwd = true, width = 90, height = 85 }
+            krax.floats.scratch = false
+            "#,
+        )
+        .unwrap();
+        let y = &cfg.floats["yazi"];
+        assert!(y.per_cwd);
+        assert_eq!(y.width, 90);
+        assert_eq!(y.command.as_ref().unwrap().last().unwrap(), "yazi");
+        assert!(!cfg.floats.contains_key("scratch"));
+    }
+
+    #[test]
+    fn bad_chords_and_unknown_settings_are_warnings() {
+        let (host, _) = host_with(
+            r#"
+            local krax = require("krax")
+            krax.keys["hyper+x"] = krax.action.zoom()
+            krax.thmee = "dark"
+            "#,
+        )
+        .unwrap();
+        assert!(host.warnings.iter().any(|w| w.contains("hyper")));
+        assert!(host.warnings.iter().any(|w| w.contains("krax.thmee")));
+    }
+
+    #[test]
+    fn live_calls_reach_the_server_state() {
+        let (host, _) = host_with("").unwrap();
+        let verbs = host.call_live("verbs", &[]).unwrap();
+        assert!(
+            verbs[0]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "screen_text")
+        );
+        let sessions = host.call_live("sessions", &[]).unwrap();
+        assert_eq!(sessions[0], serde_json::json!([]));
+        assert!(
+            host.call_live("nope", &[])
+                .unwrap_err()
+                .contains("no such call")
+        );
+    }
+}

@@ -1,0 +1,689 @@
+//! Composing a client's frame: tiled panes, separators, floats, the status
+//! bar and modal overlays — then diffing against what the client shows.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use compact_str::CompactString;
+use serde_json::json;
+
+use super::grid::{Cell, Color, CursorShape, CursorState, Grid, Style, attr};
+use super::layout::{Axis, Rect, Sep};
+use super::state::{
+    Client, ClientId, Job, Mode, PickerEntry, Segment, SessionId, State, float_rect, tab_rects,
+};
+use crate::config::StatusPosition;
+use crate::proto::{AttachTarget, Hello, ServerMsg};
+
+const MESSAGE_TTL: Duration = Duration::from_secs(3);
+
+/// A clickable tab in the status bar: start column, end column, tab index.
+type TabHit = (u16, u16, usize);
+
+impl State {
+    /// Register a new interactive client for `conn`.
+    pub fn attach(&mut self, conn: super::state::ConnId, hello: Hello) -> Result<ClientId, String> {
+        if hello.version != crate::proto::PROTOCOL_VERSION {
+            return Err(format!(
+                "client speaks protocol {} but this server speaks {}; restart the server (krax kill-server)",
+                hello.version,
+                crate::proto::PROTOCOL_VERSION
+            ));
+        }
+        let sid = match hello.target {
+            AttachTarget::Existing(name) => self
+                .find_session(&name)
+                .ok_or(format!("no session named '{name}'"))?,
+            AttachTarget::Recent => self.recent_session(None).ok_or("no sessions")?,
+            AttachTarget::New {
+                name,
+                cwd,
+                command,
+                attach_existing,
+            } => {
+                let existing = name
+                    .as_deref()
+                    .map(crate::paths::sanitize_name)
+                    .and_then(|n| self.session_by_name(&n).map(|s| s.id));
+                match existing {
+                    Some(sid) if attach_existing => sid,
+                    _ => self.new_session(
+                        name,
+                        cwd.map(Into::into),
+                        command,
+                        hello.cols,
+                        hello.rows,
+                    )?,
+                }
+            }
+        };
+        let id = self.next_id();
+        let now = self.tick();
+        self.clients.insert(
+            id,
+            Client {
+                id,
+                conn,
+                session: sid,
+                cols: hello.cols.max(10),
+                rows: hello.rows.max(3),
+                mode: super::state::Mode::Normal,
+                prev: None,
+                prev_cursor: None,
+                message: None,
+                last_used: now,
+                title: String::new(),
+                passthrough: Vec::new(),
+                status_left: None,
+                status_right: None,
+                mouse_pane: None,
+                mouse_buttons: 0,
+                tab_hits: Vec::new(),
+            },
+        );
+        let name = match self.session_mut(sid) {
+            Some(s) => {
+                s.last_used = now;
+                s.name.clone()
+            }
+            None => return Err("session vanished".into()),
+        };
+        self.resize_session(sid);
+        self.outbox.push((
+            conn,
+            ServerMsg::Attached {
+                session: name.clone(),
+                mouse: self.config.mouse,
+            },
+        ));
+        self.jobs.push(Job::Event {
+            name: "attach",
+            payload: json!({ "session": name, "client": id }),
+        });
+        Ok(id)
+    }
+
+    /// Session by exact name, numeric id, or unique name prefix.
+    pub fn find_session(&self, sel: &str) -> Option<SessionId> {
+        if let Some(s) = self.session_by_name(sel) {
+            return Some(s.id);
+        }
+        if let Ok(id) = sel.parse::<u32>()
+            && self.session(id).is_some()
+        {
+            return Some(id);
+        }
+        let mut hits = self.sessions.iter().filter(|s| s.name.starts_with(sel));
+        match (hits.next(), hits.next()) {
+            (Some(s), None) => Some(s.id),
+            _ => None,
+        }
+    }
+
+    pub fn status_tab_at(&self, cid: ClientId, col: u16) -> Option<usize> {
+        let c = self.clients.get(&cid)?;
+        c.tab_hits
+            .iter()
+            .find(|(x0, x1, _)| col >= *x0 && col < *x1)
+            .map(|(_, _, i)| *i)
+    }
+
+    /// Pull fresh screen contents from every pane.
+    pub fn refresh_panes(&mut self) {
+        for p in self.panes.values_mut() {
+            p.term.refresh();
+        }
+    }
+
+    /// Build the next frame for a client and return the bytes to send.
+    pub fn render_client(&mut self, cid: ClientId) -> Option<Vec<u8>> {
+        // Expire old messages.
+        if let Some(c) = self.clients.get_mut(&cid)
+            && c.message
+                .as_ref()
+                .is_some_and(|(_, t)| t.elapsed() > MESSAGE_TTL)
+        {
+            c.message = None;
+        }
+        let c = self.clients.get(&cid)?;
+        let s = self.session(c.session)?;
+        let area_y = self.area_y();
+        let status_on = self.config.status.enabled;
+        let mut grid = Grid::new(c.cols, c.rows);
+
+        // Space the session cannot use (a bigger client than the smallest one).
+        let pad = Cell {
+            text: CompactString::const_new("·"),
+            width: 1,
+            style: Style::fg(Color::Idx(8)),
+        };
+        let usable_rows = c.rows.saturating_sub(self.status_rows());
+        if c.cols > s.cols || usable_rows > s.rows {
+            grid.fill(0, area_y, c.cols, usable_rows, &pad);
+            grid.fill(
+                0,
+                area_y,
+                s.cols.min(c.cols),
+                s.rows.min(usable_rows),
+                &Cell::default(),
+            );
+        }
+
+        let area = s.area();
+        let tab = s.tab();
+        let (rects, seps) = tab_rects(tab, area, true);
+        let float_focused = s.focused_float().map(|f| f.id);
+        let focused_rect = rects
+            .iter()
+            .find(|(id, _)| *id == tab.focused)
+            .map(|(_, r)| *r);
+
+        for (pid, r) in &rects {
+            if let Some(p) = self.panes.get(pid) {
+                blit(&mut grid, &p.term, *r, area_y);
+            }
+        }
+        let border = &self.config.border;
+        let active_sep = if float_focused.is_none() {
+            focused_rect
+        } else {
+            None
+        };
+        draw_separators(
+            &mut grid,
+            &seps,
+            active_sep,
+            area_y,
+            border.active,
+            border.inactive,
+        );
+
+        // Floats, bottom to top.
+        let mut float_inner: Option<Rect> = None;
+        for f in s.floats.iter().filter(|f| f.visible) {
+            let r = float_rect(&f.spec, area);
+            let focused = Some(f.id) == float_focused;
+            let color = if focused {
+                border.active
+            } else {
+                border.inactive
+            };
+            let exited = self.panes.get(&f.pane).and_then(|p| p.exited);
+            let title = match exited {
+                Some(code) => format!(" {} — exited {code}, press any key ", f.title),
+                None => format!(" {} ", f.title),
+            };
+            draw_box(&mut grid, r, area_y, Style::fg(color), &title, focused);
+            let inner = Rect::new(
+                r.x + 1,
+                r.y + 1,
+                r.w.saturating_sub(2),
+                r.h.saturating_sub(2),
+            );
+            if let Some(p) = self.panes.get(&f.pane) {
+                blit(&mut grid, &p.term, inner, area_y);
+            }
+            if focused {
+                float_inner = Some(inner);
+            }
+        }
+
+        // Where the focused pane is drawn.
+        let focus_pane = s.focused_pane();
+        let focus_rect = float_inner.or(focused_rect);
+
+        // Scroll position indicators and the scroll-mode cursor line.
+        let mut scroll_overlay = None;
+        if let Mode::Scroll(st) = &c.mode {
+            scroll_overlay = Some(st.clone());
+        }
+        let visible_panes: Vec<(u32, Rect)> = rects
+            .iter()
+            .copied()
+            .chain(s.floats.iter().filter(|f| f.visible).map(|f| {
+                let r = float_rect(&f.spec, area);
+                (
+                    f.pane,
+                    Rect::new(
+                        r.x + 1,
+                        r.y + 1,
+                        r.w.saturating_sub(2),
+                        r.h.saturating_sub(2),
+                    ),
+                )
+            }))
+            .collect();
+        for (pid, r) in &visible_panes {
+            let Some(p) = self.panes.get(pid) else {
+                continue;
+            };
+            let off = p.term.scroll_offset();
+            let in_scroll = scroll_overlay.as_ref().is_some_and(|st| st.pane == *pid);
+            if off > 0 || in_scroll {
+                let label = format!("[{}/{}]", off, p.term.scrollback_len());
+                let w = label.len() as u16;
+                if r.w > w {
+                    grid.put_str(
+                        r.x + r.w - w,
+                        r.y + area_y,
+                        &label,
+                        self.config.status.mode_style,
+                        r.x + r.w,
+                    );
+                }
+            }
+            if in_scroll && let Some(st) = &scroll_overlay {
+                let rows = p.term.rows();
+                let total = p.term.scrollback_len() + rows as usize;
+                let top = total - rows as usize - off;
+                let cur = top + st.row as usize;
+                let (a, b) = match st.anchor {
+                    Some(anchor) => (anchor.min(cur), anchor.max(cur)),
+                    None => (cur, cur),
+                };
+                for vy in 0..rows.min(r.h) {
+                    let abs = top + vy as usize;
+                    if abs >= a && abs <= b {
+                        for x in r.x..r.x + r.w {
+                            if let Some(cell) = grid.get(x, r.y + area_y + vy).cloned() {
+                                let mut cell = cell;
+                                cell.style.attrs ^= attr::INVERSE;
+                                grid.set(x, r.y + area_y + vy, cell);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Status bar.
+        let status_row = if self.config.status.position == StatusPosition::Top {
+            0
+        } else {
+            c.rows - 1
+        };
+        let mut tab_hits = Vec::new();
+        let mut cursor_override = None;
+        if status_on {
+            let (hits, prompt_cursor) = self.draw_status(&mut grid, c, status_row);
+            tab_hits = hits;
+            cursor_override = prompt_cursor;
+        }
+
+        // Picker overlay.
+        let mut hide_cursor = matches!(c.mode, Mode::Scroll(_));
+        if let Mode::Picker(p) = &c.mode {
+            self.draw_picker(&mut grid, p, c.session);
+            hide_cursor = true;
+        }
+        if !status_on && let Mode::Prompt(p) = &c.mode {
+            // No status bar: show the prompt on the last row.
+            let text = format!(" {}: {}", p.label, p.input);
+            let row = c.rows - 1;
+            grid.fill(
+                0,
+                row,
+                c.cols,
+                1,
+                &Cell::blank(self.config.status.mode_style),
+            );
+            let end = grid.put_str(0, row, &text, self.config.status.mode_style, c.cols);
+            cursor_override = Some((end.min(c.cols - 1), row));
+        }
+
+        let cursor = match cursor_override {
+            Some((x, y)) => CursorState {
+                x,
+                y,
+                visible: true,
+                shape: CursorShape::Bar,
+                blink: true,
+            },
+            None => {
+                let mut cs = CursorState {
+                    x: 0,
+                    y: 0,
+                    visible: false,
+                    shape: CursorShape::Block,
+                    blink: false,
+                };
+                if let (Some(p), Some(r)) = (self.panes.get(&focus_pane), focus_rect) {
+                    let pc = p.term.cursor();
+                    cs.x = r.x + pc.x.min(r.w.saturating_sub(1));
+                    cs.y = area_y + r.y + pc.y.min(r.h.saturating_sub(1));
+                    cs.visible = pc.visible
+                        && !hide_cursor
+                        && p.term.scroll_offset() == 0
+                        && p.exited.is_none();
+                    cs.shape = pc.shape;
+                    cs.blink = pc.blink;
+                }
+                cs
+            }
+        };
+
+        // Window title for the outer terminal.
+        let title = {
+            let pane_title = self
+                .panes
+                .get(&focus_pane)
+                .map(|p| {
+                    let t = p.term.title();
+                    if t.is_empty() { p.process.clone() } else { t }
+                })
+                .unwrap_or_default();
+            format!("{} · {}", s.name, pane_title)
+        };
+
+        let c = self.clients.get_mut(&cid)?;
+        let mut out = std::mem::take(&mut c.passthrough);
+        if c.title != title {
+            out.extend_from_slice(
+                format!("\x1b]2;{}\x07", title.replace(['\x07', '\x1b'], "")).as_bytes(),
+            );
+            c.title = title;
+        }
+        super::grid::diff(c.prev.as_ref(), &grid, cursor, c.prev_cursor, &mut out);
+        c.prev = Some(grid);
+        c.prev_cursor = Some(cursor);
+        c.tab_hits = tab_hits;
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Returns tab hit regions and, for a prompt, where the cursor goes.
+    fn draw_status(
+        &self,
+        grid: &mut Grid,
+        c: &Client,
+        row: u16,
+    ) -> (Vec<TabHit>, Option<(u16, u16)>) {
+        let st = &self.config.status;
+        let cols = c.cols;
+        grid.fill(0, row, cols, 1, &Cell::blank(st.style));
+        let Some(s) = self.session(c.session) else {
+            return (Vec::new(), None);
+        };
+
+        if let Mode::Prompt(p) = &c.mode {
+            let text = format!(" {}: ", p.label);
+            let x = grid.put_str(0, row, &text, st.mode_style, cols);
+            let end = grid.put_str(x, row, &p.input, st.style, cols);
+            return (Vec::new(), Some((end.min(cols.saturating_sub(1)), row)));
+        }
+
+        let mut x = 0u16;
+        match &c.status_left {
+            Some(segs) => {
+                for seg in segs {
+                    x = grid.put_str(x, row, &seg.text, seg.style, cols);
+                }
+            }
+            None => {
+                x = grid.put_str(x, row, &format!(" {} ", s.name), st.session_style, cols);
+            }
+        }
+        x = x.saturating_add(1);
+
+        // Right side first, so tabs know how much room they have.
+        let mut right: Vec<Segment> = Vec::new();
+        let badge = match &c.mode {
+            Mode::Locked => Some(" LOCKED "),
+            Mode::Scroll(_) => Some(" SCROLL "),
+            Mode::Picker(_) => Some(" SESSIONS "),
+            _ => None,
+        };
+        if let Some((msg, _)) = &c.message {
+            right.push(Segment {
+                text: format!(" {msg} "),
+                style: st.mode_style,
+            });
+            right.push(Segment {
+                text: " ".into(),
+                style: st.style,
+            });
+        }
+        if let Some(b) = badge {
+            right.push(Segment {
+                text: b.to_string(),
+                style: st.mode_style,
+            });
+            right.push(Segment {
+                text: " ".into(),
+                style: st.style,
+            });
+        }
+        match &c.status_right {
+            Some(segs) => right.extend(segs.iter().cloned()),
+            None => right.push(Segment {
+                text: format!(" {} ", clock()),
+                style: st.style,
+            }),
+        }
+        let right_w: u16 = right
+            .iter()
+            .map(|s| unicode_width::UnicodeWidthStr::width(s.text.as_str()) as u16)
+            .sum();
+        let right_x = cols.saturating_sub(right_w);
+        let mut rx = right_x;
+        for seg in &right {
+            rx = grid.put_str(rx, row, &seg.text, seg.style, cols);
+        }
+
+        let mut hits = Vec::new();
+        for (i, t) in s.tabs.iter().enumerate() {
+            let zoom = if t.zoomed { " [Z]" } else { "" };
+            let label = format!(" {}:{}{} ", i + 1, t.name, zoom);
+            let style = if i == s.active {
+                st.active_tab_style
+            } else {
+                st.tab_style
+            };
+            let start = x;
+            let limit = right_x.saturating_sub(1);
+            if x >= limit {
+                break;
+            }
+            x = grid.put_str(x, row, &label, style, limit);
+            hits.push((start, x, i));
+        }
+        (hits, None)
+    }
+
+    fn draw_picker(&self, grid: &mut Grid, p: &super::state::PickerState, current: SessionId) {
+        let cols = grid.cols;
+        let rows = grid.rows;
+        let w = cols.saturating_sub(4).min(64).max(20.min(cols));
+        let list_h = (p.entries.len() as u16).min(rows.saturating_sub(6)).max(1);
+        let h = list_h + 3;
+        let x = (cols.saturating_sub(w)) / 2;
+        let y = (rows.saturating_sub(h)) / 2;
+        let border = Style::fg(self.config.border.active);
+        draw_box(grid, Rect::new(x, y, w, h), 0, border, " sessions ", true);
+        let inner_w = w.saturating_sub(2);
+        grid.fill(x + 1, y + 1, inner_w, h.saturating_sub(2), &Cell::default());
+
+        // Keep the selection in view.
+        let first = (p.selected as u16).saturating_sub(list_h.saturating_sub(1)) as usize;
+        for (row, (i, entry)) in p
+            .entries
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(list_h as usize)
+            .enumerate()
+        {
+            let line = match entry {
+                PickerEntry::Session(sid) => {
+                    let Some(s) = self.session(*sid) else {
+                        continue;
+                    };
+                    let attached = self.clients.values().filter(|c| c.session == *sid).count();
+                    let mark = if *sid == current { "▸" } else { " " };
+                    let att = if attached > 0 {
+                        format!(" ({attached} attached)")
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{mark} {}  {} tab{}{att}",
+                        s.name,
+                        s.tabs.len(),
+                        if s.tabs.len() == 1 { "" } else { "s" }
+                    )
+                }
+                PickerEntry::Tab(sid, ti) => {
+                    let Some(t) = self.session(*sid).and_then(|s| s.tabs.get(*ti)) else {
+                        continue;
+                    };
+                    format!("     {}: {}", ti + 1, t.name)
+                }
+            };
+            let mut style = match entry {
+                PickerEntry::Session(_) => Style::default().bold(),
+                PickerEntry::Tab(..) => Style::fg(Color::Idx(7)),
+            };
+            let yy = y + 1 + row as u16;
+            if i == p.selected {
+                style.attrs |= attr::INVERSE;
+                grid.fill(x + 1, yy, inner_w, 1, &Cell::blank(style));
+            }
+            grid.put_str(x + 1, yy, &line, style, x + 1 + inner_w);
+        }
+        let hint = " enter switch · n new · r rename · x kill · q close ";
+        grid.put_str(
+            x + 1,
+            y + h - 2,
+            hint,
+            Style::fg(Color::Idx(8)),
+            x + 1 + inner_w,
+        );
+    }
+}
+
+/// Copy a pane's cached cells into `r` (shifted down by `dy`).
+fn blit(grid: &mut Grid, term: &super::term::Term, r: Rect, dy: u16) {
+    let w = r.w.min(term.cols());
+    let h = r.h.min(term.rows());
+    for y in 0..h {
+        let mut x = 0;
+        while x < w {
+            let cell = term.cell(x, y);
+            if cell.width == 0 {
+                x += 1;
+                continue;
+            }
+            if cell.width == 2 && x + 1 >= w {
+                grid.set(r.x + x, r.y + dy + y, Cell::blank(cell.style));
+            } else {
+                grid.set(r.x + x, r.y + dy + y, cell.clone());
+            }
+            x += cell.width.max(1) as u16;
+        }
+    }
+}
+
+fn draw_separators(
+    grid: &mut Grid,
+    seps: &[Sep],
+    focused: Option<Rect>,
+    dy: u16,
+    active: Color,
+    inactive: Color,
+) {
+    let mut cells: HashSet<(u16, u16)> = HashSet::new();
+    for s in seps {
+        for y in s.rect.y..s.rect.bottom() {
+            for x in s.rect.x..s.rect.right() {
+                cells.insert((x, y));
+            }
+        }
+    }
+    let is = |x: i32, y: i32| x >= 0 && y >= 0 && cells.contains(&(x as u16, y as u16));
+    for s in seps {
+        for y in s.rect.y..s.rect.bottom() {
+            for x in s.rect.x..s.rect.right() {
+                let (xi, yi) = (x as i32, y as i32);
+                let up = is(xi, yi - 1);
+                let down = is(xi, yi + 1);
+                let left = is(xi - 1, yi);
+                let right = is(xi + 1, yi);
+                let ch = match (up, down, left, right) {
+                    (true, true, true, true) => "┼",
+                    (true, true, true, false) => "┤",
+                    (true, true, false, true) => "├",
+                    (false, true, true, true) => "┬",
+                    (true, false, true, true) => "┴",
+                    _ => match s.axis {
+                        Axis::X => "│",
+                        Axis::Y => "─",
+                    },
+                };
+                let near_focus = focused.is_some_and(|f| {
+                    f.contains(x.wrapping_sub(1), y)
+                        || f.contains(x + 1, y)
+                        || f.contains(x, y.wrapping_sub(1))
+                        || f.contains(x, y + 1)
+                });
+                let color = if near_focus { active } else { inactive };
+                grid.set(
+                    x,
+                    y + dy,
+                    Cell {
+                        text: CompactString::new(ch),
+                        width: 1,
+                        style: Style::fg(color),
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn draw_box(grid: &mut Grid, r: Rect, dy: u16, style: Style, title: &str, bold_title: bool) {
+    if r.w < 2 || r.h < 2 {
+        return;
+    }
+    let y0 = r.y + dy;
+    let y1 = y0 + r.h - 1;
+    let x1 = r.x + r.w - 1;
+    let put = |g: &mut Grid, x: u16, y: u16, ch: &str| {
+        g.set(
+            x,
+            y,
+            Cell {
+                text: CompactString::new(ch),
+                width: 1,
+                style,
+            },
+        );
+    };
+    put(grid, r.x, y0, "╭");
+    put(grid, x1, y0, "╮");
+    put(grid, r.x, y1, "╰");
+    put(grid, x1, y1, "╯");
+    for x in r.x + 1..x1 {
+        put(grid, x, y0, "─");
+        put(grid, x, y1, "─");
+    }
+    for y in y0 + 1..y1 {
+        put(grid, r.x, y, "│");
+        put(grid, x1, y, "│");
+    }
+    // Clear the inside so tiled content does not show through.
+    grid.fill(r.x + 1, y0 + 1, r.w - 2, r.h - 2, &Cell::default());
+    if !title.is_empty() && r.w > 4 {
+        let mut ts = style;
+        if bold_title {
+            ts.attrs |= attr::BOLD;
+        }
+        grid.put_str(r.x + 2, y0, title, ts, x1.saturating_sub(1));
+    }
+}
+
+/// Local wall-clock time as `HH:MM`.
+fn clock() -> String {
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&now, &mut tm) };
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}

@@ -1,0 +1,57 @@
+-- Example krax config. Copy to ~/.config/krax/init.lua and edit.
+--
+-- Settings are assigned, behaviour is registered, nothing is returned.
+-- Anything you do not mention keeps krax's default; `krax config check`
+-- loads this file and reports problems without starting anything.
+
+local krax = require("krax")
+
+-- krax.shell = "/bin/zsh"          -- default: $SHELL
+krax.term = "xterm-256color"
+krax.scrollback = 20000
+krax.mouse = true
+
+krax.border = { active = "#7aa2f7", inactive = "#414868" }
+
+-- Keys: a keyed map over the defaults (Alt chords, no prefix).
+-- A value is an action, a function, or false to unbind a default.
+krax.keys["alt+y"] = krax.action.float.toggle("yazi")
+krax.keys["alt+c"] = krax.action.float.toggle("claude")
+krax.keys["alt+e"] = krax.action.float.toggle("lazygit")
+krax.keys["alt+shift+c"] = krax.action.reload()
+
+-- A function bound to a key gets krax.live, bound to the client that pressed it.
+krax.keys["alt+p"] = function(ctx)
+  local pane = ctx.pane()
+  ctx.notify(("%s in %s"):format(pane.process or "?", pane.cwd or "?"))
+end
+
+-- Floats: named popups. Hiding one keeps its program running; toggling it
+-- back shows it exactly as it was. `per_cwd` keeps one instance per directory.
+krax.floats.yazi = { command = "yazi", cwd = "pane", per_cwd = true, width = 90, height = 85 }
+krax.floats.claude = { command = "claude", cwd = "pane", per_cwd = true, width = 90, height = 90, title = "claude" }
+krax.floats.lazygit = { command = "lazygit", cwd = "pane", width = 95, height = 95 }
+-- krax.floats.scratch = false     -- remove the default alt+f scratch shell
+
+-- Status bar.
+krax.status.position = "bottom"
+krax.status.style = { bg = "#1a1b26", fg = "#a9b1d6" }
+krax.status.session = { bg = "#7aa2f7", fg = "#1a1b26", bold = true }
+krax.status.active_tab = { bg = "#3b4261", fg = "#c0caf5", bold = true }
+
+krax.status.right = function(ctx)
+  local pane = ctx.pane()
+  local cwd = (pane.cwd or ""):gsub("^" .. (os.getenv("HOME") or "~"), "~")
+  return {
+    { text = " " .. cwd .. " ", fg = "#565f89" },
+    { text = os.date(" %H:%M "), fg = "#7aa2f7", bold = true },
+  }
+end
+
+-- Events: register as many handlers as you like; one raising does not stop
+-- the others.
+krax.on.pane_exit(function(ev)
+  if ev.code ~= 0 then
+    krax.live.notify(("pane %d exited with %d"):format(ev.pane, ev.code))
+  end
+end)
