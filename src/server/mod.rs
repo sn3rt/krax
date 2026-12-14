@@ -3,6 +3,8 @@
 //! socket, client connections and PTYs; nothing in it blocks on a peer.
 
 pub mod api;
+pub mod color;
+pub mod dissolve;
 pub mod grid;
 pub mod images;
 pub mod input;
@@ -36,6 +38,8 @@ use state::{ConnId, Job, State};
 
 /// Minimum time between frames for one client (~120 fps).
 const FRAME: Duration = Duration::from_millis(8);
+/// How often a dissolving float is redrawn (about 60 frames a second).
+const ANIM_FRAME: Duration = Duration::from_millis(16);
 const MAX_CONNECTIONS: usize = 64;
 const MAX_API_CONNECTIONS: usize = 8;
 const API_IDLE: Duration = Duration::from_secs(5);
@@ -284,6 +288,12 @@ impl Server {
                 st.refresh_names();
                 st.dirty = true;
             }
+            {
+                let mut st = self.state.borrow_mut();
+                if st.tick_animations(Instant::now()) && self.last_render.elapsed() >= ANIM_FRAME {
+                    st.dirty = true;
+                }
+            }
             if self.state.borrow().dirty && self.last_render.elapsed() >= FRAME {
                 self.render();
             }
@@ -349,6 +359,9 @@ impl Server {
         let mut t = status.min(Duration::from_secs(1));
         if st.dirty {
             t = t.min(FRAME.saturating_sub(self.last_render.elapsed()));
+        }
+        if st.animating() {
+            t = t.min(ANIM_FRAME.saturating_sub(self.last_render.elapsed()));
         }
         // Wake for message expiry and API idle checks.
         t.as_millis().min(1000) as i32

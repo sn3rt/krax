@@ -161,6 +161,8 @@ pub struct FloatSpec {
     /// One instance per working directory instead of one per session.
     pub per_cwd: bool,
     pub close_on_exit: bool,
+    /// Dissolve in and out (`krax.animations`) rather than appear at once.
+    pub animate: bool,
 }
 
 impl Default for FloatSpec {
@@ -175,6 +177,7 @@ impl Default for FloatSpec {
             title: None,
             per_cwd: false,
             close_on_exit: true,
+            animate: true,
         }
     }
 }
@@ -232,6 +235,46 @@ impl Default for BorderConfig {
     }
 }
 
+/// How long floats take to dissolve in and out (`krax.animations`), in
+/// milliseconds; 0 makes that direction instant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Animations {
+    /// Opening or showing: the pieces fall into place.
+    pub show: u32,
+    /// Hiding or closing: the float breaks apart.
+    pub hide: u32,
+    /// What the pieces glow in; the active border colour when unset.
+    pub tint: Option<Color>,
+}
+
+impl Animations {
+    /// The longest either may take, so a typo can't hold the screen.
+    pub const MAX_MS: u32 = 5000;
+
+    /// `krax.animations = true / false`: the defaults, or none at all.
+    pub fn all(on: bool) -> Self {
+        if on {
+            Self::default()
+        } else {
+            Animations {
+                show: 0,
+                hide: 0,
+                tint: None,
+            }
+        }
+    }
+}
+
+impl Default for Animations {
+    fn default() -> Self {
+        Animations {
+            show: 350,
+            hide: 400,
+            tint: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub shell: Option<String>,
@@ -241,6 +284,7 @@ pub struct Config {
     /// Accept kitty-graphics images from programs and show them (in
     /// terminals that support kitty graphics).
     pub images: bool,
+    pub animations: Animations,
     pub border: BorderConfig,
     pub status: StatusConfig,
     pub keys: HashMap<Chord, Binding>,
@@ -255,6 +299,7 @@ impl Default for Config {
             scrollback: 10_000,
             mouse: true,
             images: true,
+            animations: Animations::default(),
             border: BorderConfig::default(),
             status: StatusConfig::default(),
             keys: default_keys(),

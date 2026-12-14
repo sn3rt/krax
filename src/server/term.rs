@@ -8,7 +8,9 @@ use std::rc::Rc;
 
 use compact_str::CompactString;
 use libghostty_vt::{
-    Terminal, effect,
+    Terminal,
+    color::{Palette, Rgb as GhosttyRgb},
+    effect,
     fmt::{Format, Formatter},
     focus, key,
     kitty::graphics::{ImageFormat, PlacementIterator},
@@ -328,6 +330,27 @@ impl Term {
 
     pub fn write(&mut self, bytes: &[u8]) {
         self.terminal.vt_write(bytes);
+    }
+
+    /// Report the outer terminal's colours as this terminal's defaults, so
+    /// OSC 10/11/4 queries from the program get the real ones.
+    pub fn set_colors(&mut self, colors: &crate::proto::HostColors) {
+        let rgb = |c: [u8; 3]| GhosttyRgb {
+            r: c[0],
+            g: c[1],
+            b: c[2],
+        };
+        let _ = self.terminal.set_default_fg_color(colors.fg.map(rgb));
+        let _ = self.terminal.set_default_bg_color(colors.bg.map(rgb));
+        if colors.palette.iter().any(Option::is_some) {
+            let mut palette = Palette::default();
+            for (i, c) in colors.palette.iter().enumerate() {
+                if let Some(c) = c {
+                    palette.0[i] = rgb(*c);
+                }
+            }
+            let _ = self.terminal.set_default_color_palette(Some(palette));
+        }
     }
 
     pub fn drain_effects(&mut self) -> Vec<TermEffect> {
@@ -1113,6 +1136,32 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, TermEffect::PtyWrite(b) if b.starts_with(b"\x1b[?")))
         );
+    }
+
+    #[test]
+    fn answers_colour_queries_with_the_outer_terminals_colours() {
+        let mut t = Term::new(10, 2, 10, super::super::pty::DEFAULT_CELL, true).unwrap();
+        let mut colors = crate::proto::HostColors {
+            fg: Some([0xc0, 0xca, 0xf5]),
+            bg: Some([0x1a, 0x1b, 0x26]),
+            ..Default::default()
+        };
+        colors.palette[1] = Some([0xf7, 0x76, 0x8e]);
+        t.set_colors(&colors);
+        t.write(b"\x1b]11;?\x1b\\\x1b]10;?\x07\x1b]4;1;?\x1b\\");
+        let replies: Vec<u8> = t
+            .drain_effects()
+            .into_iter()
+            .filter_map(|e| match e {
+                TermEffect::PtyWrite(b) => Some(b),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let replies = String::from_utf8_lossy(&replies);
+        assert!(replies.contains("11;rgb:1a1a/1b1b/2626"), "{replies:?}");
+        assert!(replies.contains("10;rgb:c0c0/caca/f5f5"), "{replies:?}");
+        assert!(replies.contains("4;1;rgb:f7f7/7676/8e8e"), "{replies:?}");
     }
 
     #[test]

@@ -23,7 +23,7 @@ use mlua::chunk::ChunkMode;
 use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, UserData, UserDataMethods, Value};
 use serde_json::Value as Json;
 
-use crate::config::{Action, Binding, Config, FloatCwd, FloatSpec, StatusPosition};
+use crate::config::{Action, Animations, Binding, Config, FloatCwd, FloatSpec, StatusPosition};
 use crate::keys::Chord;
 use crate::server::api::REMOTE_VERBS;
 use crate::server::grid::{Color, Style, attr};
@@ -39,6 +39,7 @@ const KNOWN_KEYS: &[&str] = &[
     "scrollback",
     "mouse",
     "images",
+    "animations",
     "border",
     "status",
     "keys",
@@ -430,6 +431,15 @@ fn read_config(lua: &Lua, warnings: &mut Vec<String>) -> Result<Config, String> 
     if let Some(i) = krax.get::<Option<bool>>("images").map_err(lua_err)? {
         cfg.images = i;
     }
+    match krax.get::<Value>("animations").map_err(lua_err)? {
+        Value::Nil => {}
+        Value::Boolean(on) => cfg.animations = Animations::all(on),
+        Value::Table(t) => read_animations(&t, &mut cfg.animations, warnings),
+        other => warnings.push(format!(
+            "krax.animations: expected a table, true or false, got {}",
+            other.type_name()
+        )),
+    }
 
     if let Some(border) = krax.get::<Option<Table>>("border").map_err(lua_err)? {
         if let Some(c) = color_field(&border, "active", warnings) {
@@ -614,7 +624,77 @@ fn float_from_table(t: &Table) -> Result<FloatSpec, String> {
     if let Some(c) = t.get::<Option<bool>>("close_on_exit").map_err(lua_err)? {
         spec.close_on_exit = c;
     }
+    match t.get::<Value>("animate").map_err(lua_err)? {
+        Value::Nil => {}
+        Value::Boolean(a) => spec.animate = a,
+        other => {
+            return Err(format!(
+                "animate must be true or false, got {}",
+                other.type_name()
+            ));
+        }
+    }
     Ok(spec)
+}
+
+/// `krax.animations = { show = ms, hide = ms, tint = "#rrggbb" }`; anything
+/// it does not name keeps its default.
+fn read_animations(t: &Table, anims: &mut Animations, warnings: &mut Vec<String>) {
+    for pair in t.pairs::<Value, Value>() {
+        let Ok((k, v)) = pair else { continue };
+        let key = match &k {
+            Value::String(s) => s.to_string_lossy(),
+            other => {
+                warnings.push(format!(
+                    "krax.animations: keys are names, got {}",
+                    other.type_name()
+                ));
+                continue;
+            }
+        };
+        let slot = match key.as_str() {
+            "show" => &mut anims.show,
+            "hide" => &mut anims.hide,
+            "tint" => {
+                match &v {
+                    Value::String(s) => match Color::parse(&s.to_string_lossy()) {
+                        Some(c) => anims.tint = Some(c),
+                        None => warnings.push(format!(
+                            "krax.animations.tint: bad color '{}'",
+                            s.to_string_lossy()
+                        )),
+                    },
+                    other => warnings.push(format!(
+                        "krax.animations.tint: expected a color string, got {}",
+                        other.type_name()
+                    )),
+                }
+                continue;
+            }
+            other => {
+                warnings.push(format!(
+                    "krax.animations has no '{other}'; it takes show, hide and tint"
+                ));
+                continue;
+            }
+        };
+        match v {
+            Value::Integer(ms) if (0..=Animations::MAX_MS as i64).contains(&ms) => {
+                *slot = ms as u32
+            }
+            Value::Number(ms) if (0.0..=Animations::MAX_MS as f64).contains(&ms) => {
+                *slot = ms as u32
+            }
+            Value::Integer(_) | Value::Number(_) => warnings.push(format!(
+                "krax.animations.{key}: must be between 0 (instant) and {} milliseconds",
+                Animations::MAX_MS
+            )),
+            other => warnings.push(format!(
+                "krax.animations.{key}: expected milliseconds, got {}",
+                other.type_name()
+            )),
+        }
+    }
 }
 
 // ------------------------------------------------------- host primitives
@@ -734,6 +814,62 @@ mod tests {
         assert!(!cfg.mouse);
         assert_eq!(cfg.scrollback, Config::default().scrollback);
         assert_eq!(cfg.term, "xterm-256color");
+    }
+
+    #[test]
+    fn animations_are_a_table_true_or_false() {
+        let (_, cfg) = host_with("require('krax').animations.hide = 250").unwrap();
+        assert_eq!(cfg.animations.hide, 250);
+        assert_eq!(cfg.animations.show, Animations::default().show);
+
+        let (_, cfg) = host_with(
+            "local krax = require('krax')\nkrax.animations = { show = 0, tint = '#00ff66' }",
+        )
+        .unwrap();
+        assert_eq!(cfg.animations.show, 0);
+        assert_eq!(cfg.animations.hide, Animations::default().hide);
+        assert_eq!(cfg.animations.tint, Some(Color::Rgb(0, 255, 102)));
+
+        let (_, cfg) = host_with("require('krax').animations = false").unwrap();
+        assert_eq!(cfg.animations, Animations::all(false));
+        let (_, cfg) = host_with("require('krax').animations = true").unwrap();
+        assert_eq!(cfg.animations, Animations::default());
+    }
+
+    #[test]
+    fn bad_animation_settings_are_reported_and_keep_the_default() {
+        let (host, cfg) = host_with(
+            "local krax = require('krax')\nkrax.animations = { show = 99999, hide = 'slow', fade = 1 }",
+        )
+        .unwrap();
+        assert_eq!(cfg.animations, Animations::default());
+        let w = host.warnings.join("\n");
+        assert!(w.contains("krax.animations.show: must be between 0"), "{w}");
+        assert!(
+            w.contains("krax.animations.hide: expected milliseconds"),
+            "{w}"
+        );
+        assert!(w.contains("krax.animations has no 'fade'"), "{w}");
+    }
+
+    #[test]
+    fn a_float_can_opt_out_of_animating() {
+        let (host, cfg) = host_with(
+            r#"
+            local krax = require("krax")
+            krax.floats.picker = { command = "fzf", animate = false }
+            krax.floats.bad = { command = "x", animate = "no" }
+            "#,
+        )
+        .unwrap();
+        assert!(!cfg.floats["picker"].animate);
+        assert!(cfg.floats["scratch"].animate);
+        assert!(!cfg.floats.contains_key("bad"));
+        assert!(
+            host.warnings
+                .iter()
+                .any(|w| w.contains("krax.floats.bad: animate must be true or false"))
+        );
     }
 
     #[test]

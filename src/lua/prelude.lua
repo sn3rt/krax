@@ -9,6 +9,7 @@ krax.keys = {}
 krax.floats = {}
 krax.status = {}
 krax.border = {}
+krax.animations = {}
 
 krax._callbacks = {}
 

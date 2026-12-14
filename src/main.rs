@@ -103,6 +103,9 @@ enum Cmd {
         /// Keep the float open after the command exits.
         #[arg(long)]
         keep: bool,
+        /// Appear and go at once instead of dissolving in and out.
+        #[arg(long)]
+        no_animate: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -317,6 +320,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             cwd,
             wait,
             keep,
+            no_animate,
             command,
         } => {
             let req = json!({
@@ -328,6 +332,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 "cwd": cwd.map(|c| c.to_string_lossy().into_owned()),
                 "wait": wait,
                 "close_on_exit": !keep,
+                "animate": !no_animate,
             });
             if wait {
                 let reply = client::call_wait(&server, "float_open", vec![req])?;

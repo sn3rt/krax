@@ -439,3 +439,116 @@ fn kitty_images_reach_the_outer_terminal_and_hide_under_floats() {
     );
     k.wait_for("images back", || drawn(&k, "outer") == expected);
 }
+
+/// Whether `screen` shows a piece of a dissolving float (the glyphs pieces
+/// shimmer into; nothing else on these screens draws katakana).
+fn shows_pieces(screen: &str) -> bool {
+    screen
+        .chars()
+        .any(|c| ('\u{ff71}'..='\u{ff89}').contains(&c) || "▓▒░".contains(c))
+}
+
+/// Watch `server`'s screen for `ms` and report whether pieces ever showed.
+fn saw_pieces(k: &Krax, server: &str, ms: u64) -> bool {
+    let until = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < until {
+        if shows_pieces(&k.screen(server)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+/// Floats dissolve in when shown, break apart when hidden and when their
+/// program exits — while the API reports the new state at once.
+#[test]
+fn floats_dissolve_in_and_out() {
+    let k = Krax::new("dissolve");
+    let dir = k.root.join("config").join("krax");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("init.lua"),
+        r#"local krax = require("krax")
+krax.animations = { show = 1500, hide = 1500 }
+krax.floats.slow = { command = "echo MARKER-IN-FLOAT; sleep 60", title = "slowfloat", width = 60, height = 60 }
+krax.floats.quick = { command = "echo QUICK-FLOAT; sleep 2", title = "quickfloat", width = 60, height = 60 }
+"#,
+    )
+    .unwrap();
+    assert!(
+        k.run("inner", &["new", "-d", "-s", "work", "--", "/bin/sh"])
+            .status
+            .success()
+    );
+    let attach = format!(
+        "XDG_RUNTIME_DIR={} exec {BIN} -f -L inner attach -t work",
+        k.root.join("rt").display()
+    );
+    assert!(
+        k.run(
+            "outer",
+            &["new", "-d", "-s", "host", "--", "/bin/sh", "-c", &attach]
+        )
+        .status
+        .success()
+    );
+    k.wait_for("client attached", || {
+        k.result("inner", "sessions", &[])[0]["attached"] == json!(1)
+    });
+    k.wait_for("status bar", || {
+        k.screen("outer").lines().any(|l| l.starts_with(" work "))
+    });
+    let visible = |name: &str| {
+        k.result("inner", "floats", &[])
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == json!(name) && f["visible"] == json!(true))
+    };
+
+    // Opening: shown at once as far as the API goes, falling into place on
+    // screen, then whole.
+    assert_eq!(
+        k.result("inner", "float_show", &[json!("slow"), json!("work")]),
+        json!(true)
+    );
+    assert!(visible("slow"));
+    assert!(saw_pieces(&k, "outer", 1200), "pieces while opening");
+    k.wait_for("the whole float", || {
+        let s = k.screen("outer");
+        s.contains("╭─ slowfloat") && s.contains("MARKER-IN-FLOAT") && !shows_pieces(&s)
+    });
+
+    // Hiding: hidden at once, breaking apart on screen, then gone.
+    assert_eq!(
+        k.result("inner", "float_hide", &[json!("slow"), json!("work")]),
+        json!(false)
+    );
+    assert!(!visible("slow"));
+    assert!(saw_pieces(&k, "outer", 1200), "pieces while hiding");
+    k.wait_for("float gone", || {
+        let s = k.screen("outer");
+        !s.contains("slowfloat") && !s.contains("MARKER-IN-FLOAT") && !shows_pieces(&s)
+    });
+
+    // Closing: the program exits, the float is gone from the API, and what
+    // it last showed still breaks apart on screen.
+    k.result("inner", "float_show", &[json!("quick"), json!("work")]);
+    k.wait_for("quick float whole", || {
+        let s = k.screen("outer");
+        s.contains("╭─ quickfloat") && !shows_pieces(&s)
+    });
+    k.wait_for("quick float closed", || {
+        k.result("inner", "floats", &[])
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["name"] != json!("quick"))
+    });
+    assert!(saw_pieces(&k, "outer", 1200), "pieces after closing");
+    k.wait_for("closed float gone", || {
+        let s = k.screen("outer");
+        !s.contains("QUICK-FLOAT") && !shows_pieces(&s)
+    });
+}

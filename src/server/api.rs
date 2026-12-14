@@ -178,6 +178,7 @@ impl State {
             "focus" => {
                 let pid = self.resolve_pane(arg(0))?;
                 let (sid, loc) = self.locate(pid).ok_or("no such pane")?;
+                let anims = self.config.animations;
                 let s = self.session_mut(sid).ok_or("no such session")?;
                 match loc {
                     Loc::Tab(ti) => {
@@ -191,9 +192,10 @@ impl State {
                     }
                     Loc::Float(fid) => {
                         if let Some(i) = s.floats.iter().position(|f| f.id == fid) {
-                            let mut f = s.floats.remove(i);
-                            f.visible = true;
+                            let f = s.floats.remove(i);
                             s.floats.push(f);
+                            let top = s.floats.len() - 1;
+                            s.set_float_visible(top, true, &anims);
                         }
                         s.float_focus = Some(fid);
                     }
@@ -346,6 +348,9 @@ impl State {
                 }
                 if let Some(c) = o.get("close_on_exit").and_then(Value::as_bool) {
                     spec.close_on_exit = c;
+                }
+                if let Some(a) = o.get("animate").and_then(Value::as_bool) {
+                    spec.animate = a;
                 }
                 let cwd = match o.get("cwd").and_then(Value::as_str) {
                     Some(c) => {

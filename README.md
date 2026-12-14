@@ -74,7 +74,8 @@ krax.on.pane_exit(function(ev) end)              -- attach, detach, session_crea
                                                  -- pane_exit, cwd, title, bell, float_show, float_hide
 ```
 
-- **Floats:** set `command` (a string or an argv list), `cwd` (`"pane"`, `"session"` or a path), `width` and `height` in percent, optional `x` and `y`, plus `title`, `per_cwd` (one instance per directory) and `close_on_exit`. Hiding a float keeps its program running.
+- **Floats:** set `command` (a string or an argv list), `cwd` (`"pane"`, `"session"` or a path), `width` and `height` in percent, optional `x` and `y`, plus `title`, `per_cwd` (one instance per directory), `close_on_exit` and `animate`. Hiding a float keeps its program running.
+- **Float animations:** a float breaks into pieces when it hides or closes, and the same effect plays backwards when it opens. See [Float animations](#float-animations).
 - **Errors:**
   - `krax config check [path]` loads a config and reports problems.
   - A raise while loading the config is fatal and names file and line.
@@ -85,6 +86,30 @@ krax.on.pane_exit(function(ev) end)              -- attach, detach, session_crea
   - modules under `lua/` are `require`d;
   - `pack/*/start/*` and `after/` work as in neovim.
   - `--no-plugins` turns them all off.
+
+## Float animations
+
+A float that hides or closes breaks apart: border, title and content lift
+off in ribbons, shimmer into Matrix glyphs, fade into whatever is beneath and
+leave short trails. Opening plays the same effect backwards, so the pieces
+fall into place. It is krax's own port of [buff](../buff)'s animated clear.
+
+```lua
+krax.animations = { show = 350, hide = 400 }  -- milliseconds; 0 makes that direction instant
+krax.animations = { tint = "#00ff66" }          -- what pieces glow in (default: border.active)
+krax.animations = false                         -- every float appears and goes at once
+krax.floats.picker = { command = "fzf", animate = false }  -- just this one
+```
+
+- The change takes effect at once: focus, keys and `krax api floats` see a
+  hidden float as hidden while it is still dissolving on screen.
+- Toggling again mid-way turns the animation round from the frame it is on.
+- `krax float --no-animate -- cmd` opens an ad-hoc float without it.
+- Pieces fade toward the colours of the terminal you attach from: krax asks
+  it with OSC 10/11/4 when attaching. Programs in panes get the same colours
+  when they ask (buff, fex, editors).
+- Images in a float vanish cell by cell as it breaks apart, and come back
+  once it has fully opened.
 
 ## Images
 

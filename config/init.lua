@@ -34,6 +34,11 @@ krax.floats.claude = { command = "claude", cwd = "pane", per_cwd = true, width =
 krax.floats.lazygit = { command = "lazygit", cwd = "pane", width = 95, height = 95 }
 -- krax.floats.scratch = false     -- remove the default alt+f scratch shell
 
+-- Floats break into pieces when they hide or close, and fall back into
+-- place when they open (milliseconds; 0 = instant, or `false` for none).
+-- A float with `animate = false` always appears and goes at once.
+krax.animations = { show = 350, hide = 400 }
+
 -- Status bar.
 krax.status.position = "bottom"
 krax.status.style = { bg = "#1a1b26", fg = "#a9b1d6" }

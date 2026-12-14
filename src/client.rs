@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 
 use crate::keys::{KeyCode, KeyEvent, KeyKind, Mods};
 use crate::proto::{
-    self, AttachTarget, ClientMsg, Hello, MAX_API_RESPONSE, MAX_FRAME, MouseButton, MouseEvent,
-    MouseKind, PROTOCOL_VERSION, ServerMsg,
+    self, AttachTarget, ClientMsg, Hello, HostColors, MAX_API_RESPONSE, MAX_FRAME, MouseButton,
+    MouseEvent, MouseKind, PROTOCOL_VERSION, ServerMsg,
 };
 
 /// How to start a server when none is running.
@@ -216,6 +216,8 @@ pub struct TermCaps {
     pub graphics: bool,
     /// Cell size in pixels, `(0, 0)` when it would not say.
     pub cell: (u16, u16),
+    /// Its colours, as far as it answered OSC 10/11/4.
+    pub colors: HostColors,
 }
 
 fn cell_px_from_ioctl() -> Option<(u16, u16)> {
@@ -224,19 +226,26 @@ fn cell_px_from_ioctl() -> Option<(u16, u16)> {
         .then(|| (ws.width / ws.columns, ws.height / ws.rows))
 }
 
-/// Ask the terminal, in raw mode, whether it shows kitty graphics and how
-/// big its cells are. Every terminal answers the trailing device-attributes
-/// query, so its reply ends the wait early; silence ends it after 500ms.
+/// Ask the terminal, in raw mode, whether it shows kitty graphics, how big
+/// its cells are and what its colours are. Every terminal answers the
+/// trailing device-attributes query, so its reply ends the wait early;
+/// silence ends it after 500ms.
 fn probe_terminal() -> TermCaps {
     let mut caps = TermCaps {
-        graphics: false,
         cell: cell_px_from_ioctl().unwrap_or((0, 0)),
+        ..TermCaps::default()
     };
     if terminal::enable_raw_mode().is_err() {
         return caps;
     }
     let mut out = io::stdout();
-    let _ = out.write_all(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[c");
+    let mut query = Vec::from(&b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t"[..]);
+    query.extend_from_slice(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
+    for i in 0..16 {
+        query.extend_from_slice(format!("\x1b]4;{i};?\x1b\\").as_bytes());
+    }
+    query.extend_from_slice(b"\x1b[c");
+    let _ = out.write_all(&query);
     let _ = out.flush();
     let deadline = std::time::Instant::now() + Duration::from_millis(500);
     let mut buf = Vec::new();
@@ -287,6 +296,29 @@ fn parse_probe(buf: &[u8], caps: &mut TermCaps) -> bool {
             }
         }
     }
+    // OSC 10/11/4 colour replies, ended by BEL or ST.
+    for (i, _) in s.match_indices("\x1b]") {
+        let rest = &s[i + 2..];
+        let Some(end) = rest.find(['\x07', '\x1b']) else {
+            continue;
+        };
+        let mut parts = rest[..end].splitn(3, ';');
+        let (kind, a, b) = (parts.next(), parts.next(), parts.next());
+        let rgb = |v: Option<&str>| v.and_then(crate::server::color::parse_x11);
+        match kind {
+            Some("10") => caps.colors.fg = rgb(a).or(caps.colors.fg),
+            Some("11") => caps.colors.bg = rgb(a).or(caps.colors.bg),
+            Some("4") => {
+                if let Some(n) = a.and_then(|n| n.parse::<usize>().ok())
+                    && n < 16
+                    && let Some(c) = rgb(b)
+                {
+                    caps.colors.palette[n] = Some(c);
+                }
+            }
+            _ => {}
+        }
+    }
     // CSI ? digits/semicolons c
     s.match_indices("\x1b[?").any(|(i, _)| {
         let rest = &s.as_bytes()[i + 3..];
@@ -314,6 +346,7 @@ pub fn attach(server: &str, target: AttachTarget, spawn: &SpawnOpts) -> anyhow::
         cell_w: caps.cell.0,
         cell_h: caps.cell.1,
         graphics: caps.graphics,
+        colors: caps.colors,
     };
     GRAPHICS.store(caps.graphics, Ordering::SeqCst);
     proto::write_frame(
@@ -487,11 +520,30 @@ mod tests {
             caps,
             TermCaps {
                 graphics: true,
-                cell: (9, 18)
+                cell: (9, 18),
+                ..TermCaps::default()
             }
         );
         let mut plain = TermCaps::default();
         assert!(parse_probe(b"\x1b[?1;2c", &mut plain));
         assert!(!plain.graphics);
+    }
+
+    #[test]
+    fn colour_replies_are_read_with_either_terminator() {
+        let reply = b"\x1b]10;rgb:c0c0/caca/f5f5\x1b\\\x1b]11;rgb:1a/1b/26\x07\
+                      \x1b]4;1;rgb:f7f7/7676/8e8e\x1b\\\x1b]4;20;rgb:0/0/0\x1b\\\x1b[?62c";
+        let mut caps = TermCaps::default();
+        // Cut mid-reply: what has arrived is read, the rest waits.
+        assert!(!parse_probe(&reply[..30], &mut caps));
+        assert!(parse_probe(reply, &mut caps));
+        assert_eq!(caps.colors.fg, Some([0xc0, 0xca, 0xf5]));
+        assert_eq!(caps.colors.bg, Some([0x1a, 0x1b, 0x26]));
+        assert_eq!(caps.colors.palette[1], Some([0xf7, 0x76, 0x8e]));
+        assert!(caps.colors.palette[2].is_none());
+        // A terminal that ignores the queries leaves them unknown.
+        let mut silent = TermCaps::default();
+        assert!(parse_probe(b"\x1b[?1;2c", &mut silent));
+        assert_eq!(silent.colors, HostColors::default());
     }
 }

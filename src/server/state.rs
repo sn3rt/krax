@@ -9,13 +9,14 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
+use super::dissolve::{Anim, Dir};
 use super::grid::{CursorState, Grid, Style};
 use super::images::{ClientImages, ImageIds};
 use super::layout::{Node, PaneId, Rect, Sep};
 use super::pty::{CellPx, DEFAULT_CELL, Pty, SpawnSpec};
 use super::term::{Term, TermEffect};
-use crate::config::{Config, FloatCwd, FloatSpec, StatusPosition};
-use crate::proto::ServerMsg;
+use crate::config::{Animations, Config, FloatCwd, FloatSpec, StatusPosition};
+use crate::proto::{HostColors, ServerMsg};
 
 pub type SessionId = u32;
 pub type TabId = u32;
@@ -72,6 +73,27 @@ pub struct Float {
     pub title: String,
     /// An API connection waiting for this float to exit (`krax float --wait`).
     pub waiter: Option<ConnId>,
+    /// Dissolving in or out. A hidden float is still drawn while it
+    /// dissolves out.
+    pub anim: Option<Anim>,
+}
+
+impl Float {
+    /// Drawn this frame: shown, or still dissolving out.
+    pub fn drawn(&self) -> bool {
+        self.visible || self.anim.is_some_and(|a| a.dir == Dir::Out)
+    }
+}
+
+/// A float that has closed, still dissolving: what it last showed.
+pub struct Ghost {
+    /// The session area it was taken in; a resize drops it.
+    pub area: Rect,
+    /// Where it was, in session coordinates.
+    pub rect: Rect,
+    pub cells: Grid,
+    pub anim: Anim,
+    pub seed: u64,
 }
 
 pub struct Session {
@@ -85,6 +107,8 @@ pub struct Session {
     pub floats: Vec<Float>,
     /// Focus is on this float (when visible) instead of the tiled layout.
     pub float_focus: Option<FloatId>,
+    /// Closed floats still dissolving, drawn above the others.
+    pub ghosts: Vec<Ghost>,
     pub created: u64,
     pub last_used: u64,
     /// Size of the pane area (excluding the status bar).
@@ -111,6 +135,30 @@ impl Session {
             Some(f) => f.pane,
             None => self.tab().focused,
         }
+    }
+
+    /// Show or hide float `i`. Everything that reads `visible` — focus,
+    /// input, the API — sees the change at once; the float then dissolves
+    /// in or out, turning round from where it is if it was already going.
+    pub fn set_float_visible(&mut self, i: usize, on: bool, anims: &Animations) {
+        let Some(f) = self.floats.get_mut(i) else {
+            return;
+        };
+        if f.visible == on {
+            return;
+        }
+        f.visible = on;
+        let (dir, ms) = if on {
+            (Dir::In, anims.show)
+        } else {
+            (Dir::Out, anims.hide)
+        };
+        f.anim = (ms > 0 && f.spec.animate).then(|| Anim::begin(dir, ms, f.anim, Instant::now()));
+    }
+
+    /// Whether anything in the session is dissolving.
+    pub fn animating(&self) -> bool {
+        !self.ghosts.is_empty() || self.floats.iter().any(|f| f.anim.is_some())
     }
 }
 
@@ -190,6 +238,8 @@ pub struct Client {
     pub tab_hits: Vec<(u16, u16, usize)>,
     /// The client's terminal shows kitty graphics.
     pub graphics: bool,
+    /// Its terminal's colours, for effects that blend them.
+    pub colors: HostColors,
     /// Images its terminal holds.
     pub images: ClientImages,
 }
@@ -229,6 +279,9 @@ pub struct State {
     pub cell_px: CellPx,
     /// Server-wide ids for the images programs send.
     pub image_ids: ImageIds,
+    /// The most recently attached client's terminal colours, which panes
+    /// report to their programs (OSC 10/11/4).
+    pub host_colors: Option<HostColors>,
 }
 
 impl State {
@@ -252,7 +305,49 @@ impl State {
             had_session: false,
             cell_px: DEFAULT_CELL,
             image_ids: ImageIds::default(),
+            host_colors: None,
         }
+    }
+
+    /// Adopt a client's terminal colours, so programs asking for the
+    /// background (buff, fex, editors) get the real one.
+    pub fn set_host_colors(&mut self, colors: HostColors) {
+        if colors == HostColors::default() || self.host_colors == Some(colors) {
+            return;
+        }
+        self.host_colors = Some(colors);
+        for p in self.panes.values_mut() {
+            p.term.set_colors(&colors);
+        }
+    }
+
+    /// Whether any float is dissolving.
+    pub fn animating(&self) -> bool {
+        self.sessions.iter().any(Session::animating)
+    }
+
+    /// Retire animations that have finished. Returns whether any are still
+    /// running; one ending asks for a last, clean frame.
+    pub fn tick_animations(&mut self, now: Instant) -> bool {
+        let mut ended = false;
+        let mut running = false;
+        for s in &mut self.sessions {
+            let area = s.area();
+            let before = s.ghosts.len();
+            s.ghosts.retain(|g| !g.anim.done(now) && g.area == area);
+            ended |= s.ghosts.len() != before;
+            for f in &mut s.floats {
+                if f.anim.is_some_and(|a| a.done(now)) {
+                    f.anim = None;
+                    ended = true;
+                }
+            }
+            running |= s.animating();
+        }
+        if ended {
+            self.dirty = true;
+        }
+        running
     }
 
     /// Adopt a client's cell size; every pane is told so programs size
@@ -397,13 +492,16 @@ impl State {
         let spec = SpawnSpec { argv, cwd, env };
         let pty = Pty::spawn(&spec, cols, rows, self.cell_px)
             .map_err(|e| format!("spawn failed: {e}"))?;
-        let term = Term::new(
+        let mut term = Term::new(
             cols,
             rows,
             self.config.scrollback,
             self.cell_px,
             self.config.images,
         )?;
+        if let Some(colors) = &self.host_colors {
+            term.set_colors(colors);
+        }
         let process = spec.argv[0].rsplit('/').next().unwrap_or("").to_string();
         self.panes.insert(
             id,
@@ -568,10 +666,16 @@ impl State {
         let Some(i) = s.floats.iter().position(|f| f.id == fid) else {
             return;
         };
+        let anims = self.config.animations;
+        let ghost = self.ghost_of(sid, i, &anims);
+        let Some(s) = self.session_mut(sid) else {
+            return;
+        };
         let f = s.floats.remove(i);
         if s.float_focus == Some(fid) {
             s.float_focus = None;
         }
+        s.ghosts.extend(ghost);
         self.panes.remove(&f.pane);
         if let Some(conn) = f.waiter {
             self.api_replies
@@ -709,6 +813,7 @@ impl State {
             last_tab: None,
             floats: Vec::new(),
             float_focus: None,
+            ghosts: Vec::new(),
             created: unix_now(),
             last_used: now,
             cols: cols.max(2),
@@ -880,6 +985,7 @@ impl State {
         } else {
             String::new()
         };
+        let anims = self.config.animations;
         let s = self.session_mut(sid).ok_or("no such session")?;
         let found = s.floats.iter().position(|f| f.name == name && f.key == key);
         match found {
@@ -889,25 +995,26 @@ impl State {
                 let focused = s.float_focus == Some(id);
                 match mode {
                     FloatOp::Hide => {
-                        s.floats[i].visible = false;
+                        s.set_float_visible(i, false, &anims);
                         if focused {
                             s.float_focus = None;
                         }
                     }
                     FloatOp::Toggle if visible && focused => {
-                        s.floats[i].visible = false;
+                        s.set_float_visible(i, false, &anims);
                         s.float_focus = None;
                     }
                     FloatOp::Toggle | FloatOp::Show => {
                         // Only one instance of a named float is visible at a time.
-                        for f in s.floats.iter_mut() {
-                            if f.name == name && f.id != id {
-                                f.visible = false;
+                        for j in 0..s.floats.len() {
+                            if s.floats[j].name == name && s.floats[j].id != id {
+                                s.set_float_visible(j, false, &anims);
                             }
                         }
-                        let mut f = s.floats.remove(i);
-                        f.visible = true;
+                        let f = s.floats.remove(i);
                         s.floats.push(f);
+                        let top = s.floats.len() - 1;
+                        s.set_float_visible(top, true, &anims);
                         s.float_focus = Some(id);
                     }
                 }
@@ -972,10 +1079,11 @@ impl State {
         )?;
         let id = self.next_id();
         let title = spec.title.clone().unwrap_or_else(|| name.clone());
+        let anims = self.config.animations;
         let s = self.session_mut(sid).ok_or("no such session")?;
-        for f in s.floats.iter_mut() {
-            if f.name == name {
-                f.visible = false;
+        for j in 0..s.floats.len() {
+            if s.floats[j].name == name {
+                s.set_float_visible(j, false, &anims);
             }
         }
         s.floats.push(Float {
@@ -983,11 +1091,14 @@ impl State {
             name: name.clone(),
             key,
             pane,
-            visible: true,
+            visible: false,
             spec,
             title,
             waiter,
+            anim: None,
         });
+        let top = s.floats.len() - 1;
+        s.set_float_visible(top, true, &anims);
         s.float_focus = Some(id);
         self.jobs.push(Job::Event {
             name: "float_show",
@@ -998,9 +1109,10 @@ impl State {
     }
 
     pub fn hide_all_floats(&mut self, sid: SessionId) {
+        let anims = self.config.animations;
         if let Some(s) = self.session_mut(sid) {
-            for f in s.floats.iter_mut() {
-                f.visible = false;
+            for i in 0..s.floats.len() {
+                s.set_float_visible(i, false, &anims);
             }
             s.float_focus = None;
         }

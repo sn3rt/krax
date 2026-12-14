@@ -115,6 +115,18 @@ pub struct Hello {
     /// The terminal answered the kitty graphics query.
     #[serde(default)]
     pub graphics: bool,
+    /// The terminal's own colours, as far as it answered OSC 10/11/4.
+    #[serde(default)]
+    pub colors: HostColors,
+}
+
+/// The outer terminal's default foreground, background and first sixteen
+/// palette entries; `None` where it would not say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostColors {
+    pub fg: Option<[u8; 3]>,
+    pub bg: Option<[u8; 3]>,
+    pub palette: [Option<[u8; 3]>; 16],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

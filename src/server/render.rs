@@ -3,9 +3,10 @@
 
 use std::collections::HashSet;
 
+use super::dissolve::{self, Anim, Dir, Fx, seed_for};
 use super::images::{self, ImageIds, ImageUse};
 use super::layout::PaneId;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use serde_json::json;
@@ -13,9 +14,10 @@ use serde_json::json;
 use super::grid::{Cell, Color, CursorShape, CursorState, Grid, Style, attr};
 use super::layout::{Axis, Rect, Sep};
 use super::state::{
-    Client, ClientId, Job, Mode, PickerEntry, Segment, SessionId, State, float_rect, tab_rects,
+    Client, ClientId, Float, Ghost, Job, Mode, PickerEntry, Segment, SessionId, State, float_rect,
+    tab_rects,
 };
-use crate::config::StatusPosition;
+use crate::config::{Animations, StatusPosition};
 use crate::proto::{AttachTarget, Hello, ServerMsg};
 
 const MESSAGE_TTL: Duration = Duration::from_secs(3);
@@ -35,6 +37,7 @@ impl State {
         }
         // Before any session is made, so its first pane already knows.
         self.set_cell_px(hello.cell_w, hello.cell_h);
+        self.set_host_colors(hello.colors);
         let sid = match hello.target {
             AttachTarget::Existing(name) => self
                 .find_session(&name)
@@ -85,6 +88,7 @@ impl State {
                 mouse_buttons: 0,
                 tab_hits: Vec::new(),
                 graphics: hello.graphics,
+                colors: hello.colors,
                 images: Default::default(),
             },
         );
@@ -151,7 +155,7 @@ impl State {
         };
         let (rects, _) = tab_rects(s.tab(), s.area(), true);
         let mut out: Vec<PaneId> = rects.into_iter().map(|(p, _)| p).collect();
-        out.extend(s.floats.iter().filter(|f| f.visible).map(|f| f.pane));
+        out.extend(s.floats.iter().filter(|f| f.drawn()).map(|f| f.pane));
         out
     }
 
@@ -257,35 +261,43 @@ impl State {
             border.inactive,
         );
 
-        // Floats, bottom to top.
+        // Floats, bottom to top; one that is dissolving in or out is drawn
+        // on its own first, then broken up over what is beneath it.
+        let now = Instant::now();
+        let tint = c
+            .colors
+            .resolve(self.config.animations.tint.unwrap_or(border.active), false);
+        let clip = Rect::new(0, area_y, s.cols.min(c.cols), s.rows.min(usable_rows));
+        let fx = |seed| Fx {
+            host: &c.colors,
+            tint,
+            seed,
+            clip,
+        };
         let mut float_inner: Option<Rect> = None;
-        for f in s.floats.iter().filter(|f| f.visible) {
+        let mut float_arriving = false;
+        for f in s.floats.iter().filter(|f| f.drawn()) {
             let r = float_rect(&f.spec, area);
             let focused = Some(f.id) == float_focused;
-            let color = if focused {
-                border.active
-            } else {
-                border.inactive
-            };
-            let exited = self.panes.get(&f.pane).and_then(|p| p.exited);
-            let title = match exited {
-                Some(code) => format!(" {} — exited {code}, press any key ", f.title),
-                None => format!(" {} ", f.title),
-            };
-            draw_box(&mut grid, r, area_y, Style::fg(color), &title, focused);
-            let inner = Rect::new(
-                r.x + 1,
-                r.y + 1,
-                r.w.saturating_sub(2),
-                r.h.saturating_sub(2),
-            );
-            if let Some(p) = self.panes.get(&f.pane) {
-                let img = graphics.then_some((&self.image_ids, f.pane));
-                blit(&mut grid, &p.term, inner, area_y, img, &mut uses);
+            match f.anim {
+                Some(a) => {
+                    let mut alone = Grid::new(r.w, r.h);
+                    let at = Rect::new(0, 0, r.w, r.h);
+                    self.draw_float(&mut alone, f, at, 0, focused, graphics, &mut uses);
+                    let (x, y) = (r.x, r.y + area_y);
+                    dissolve::apply(&mut grid, &alone, x, y, a.t(now), &fx(seed_for(f.id)));
+                    float_arriving |= focused;
+                }
+                None => self.draw_float(&mut grid, f, r, area_y, focused, graphics, &mut uses),
             }
             if focused {
-                float_inner = Some(inner);
+                float_inner = Some(inner_rect(r));
             }
+        }
+        // Floats that have closed, still breaking apart.
+        for g in s.ghosts.iter().filter(|g| g.area == area) {
+            let (x, y) = (g.rect.x, g.rect.y + area_y);
+            dissolve::apply(&mut grid, &g.cells, x, y, g.anim.t(now), &fx(g.seed));
         }
 
         // Where the focused pane is drawn.
@@ -370,8 +382,9 @@ impl State {
             cursor_override = prompt_cursor;
         }
 
-        // Picker overlay.
-        let mut hide_cursor = matches!(c.mode, Mode::Scroll(_));
+        // Picker overlay. No cursor while the float it belongs to is still
+        // falling into place.
+        let mut hide_cursor = matches!(c.mode, Mode::Scroll(_)) || float_arriving;
         if let Mode::Picker(p) = &c.mode {
             self.draw_picker(&mut grid, p, c.session);
             hide_cursor = true;
@@ -451,6 +464,65 @@ impl State {
         c.prev_cursor = Some(cursor);
         c.tab_hits = tab_hits;
         (!out.is_empty()).then_some(out)
+    }
+
+    /// Draw float `f` — border, title and program — with its box at `r`
+    /// (rows offset by `dy`).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_float(
+        &self,
+        grid: &mut Grid,
+        f: &Float,
+        r: Rect,
+        dy: u16,
+        focused: bool,
+        graphics: bool,
+        uses: &mut HashSet<ImageUse>,
+    ) {
+        let border = &self.config.border;
+        let color = if focused {
+            border.active
+        } else {
+            border.inactive
+        };
+        let exited = self.panes.get(&f.pane).and_then(|p| p.exited);
+        let title = match exited {
+            Some(code) => format!(" {} — exited {code}, press any key ", f.title),
+            None => format!(" {} ", f.title),
+        };
+        draw_box(grid, r, dy, Style::fg(color), &title, focused);
+        if let Some(p) = self.panes.get(&f.pane) {
+            let img = graphics.then_some((&self.image_ids, f.pane));
+            blit(grid, &p.term, inner_rect(r), dy, img, uses);
+        }
+    }
+
+    /// What float `i` leaves behind to dissolve as it closes: a picture of
+    /// it as last shown. None when it is not on screen or does not animate.
+    pub fn ghost_of(&self, sid: SessionId, i: usize, anims: &Animations) -> Option<Ghost> {
+        let s = self.session(sid)?;
+        let f = s.floats.get(i)?;
+        if !f.drawn() || anims.hide == 0 || !f.spec.animate {
+            return None;
+        }
+        let area = s.area();
+        let r = float_rect(&f.spec, area);
+        let mut cells = Grid::new(r.w, r.h);
+        let focused = s.float_focus == Some(f.id) && f.visible;
+        // No images: the program's go with it.
+        let at = Rect::new(0, 0, r.w, r.h);
+        self.draw_float(&mut cells, f, at, 0, focused, false, &mut HashSet::new());
+        let anim = match f.anim {
+            Some(a) if a.dir == Dir::Out => a,
+            prev => Anim::begin(Dir::Out, anims.hide, prev, Instant::now()),
+        };
+        Some(Ghost {
+            area,
+            rect: r,
+            cells,
+            anim,
+            seed: seed_for(f.id),
+        })
     }
 
     /// Returns tab hit regions and, for a prompt, where the cursor goes.
@@ -927,6 +999,16 @@ fn draw_separators(
             }
         }
     }
+}
+
+/// The part of a float's box its program draws in.
+fn inner_rect(r: Rect) -> Rect {
+    Rect::new(
+        r.x + 1,
+        r.y + 1,
+        r.w.saturating_sub(2),
+        r.h.saturating_sub(2),
+    )
 }
 
 fn draw_box(grid: &mut Grid, r: Rect, dy: u16, style: Style, title: &str, bold_title: bool) {
