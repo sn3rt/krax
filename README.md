@@ -74,7 +74,7 @@ krax.on.pane_exit(function(ev) end)              -- attach, detach, session_crea
                                                  -- pane_exit, cwd, title, bell, float_show, float_hide
 ```
 
-- **Floats:** set `command` (a string or an argv list), `cwd` (`"pane"`, `"session"` or a path), `width` and `height` in percent, optional `x` and `y`, plus `title`, `per_cwd` (one instance per directory), `close_on_exit` and `animate`. Hiding a float keeps its program running.
+- **Floats:** set `command` (a string or an argv list), `cwd` (`"pane"`, `"session"` or a path), `width` and `height` in percent, optional `x` and `y`, plus `title`, `per_cwd` (one instance per directory), `close_on_exit` and `animate`. Hiding a float keeps its program running. One float is up at a time: showing another hides the one that was up (it dissolves out as the new one dissolves in). Ad-hoc floats from `krax float` open on top of it instead, so a picker a program opens keeps its parent in view.
 - **Float animations:** a float breaks into pieces when it hides or closes, and the same effect plays backwards when it opens. See [Float animations](#float-animations).
 - **Errors:**
   - `krax config check [path]` loads a config and reports problems.

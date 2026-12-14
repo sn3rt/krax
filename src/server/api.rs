@@ -191,6 +191,7 @@ impl State {
                         }
                     }
                     Loc::Float(fid) => {
+                        let hidden = s.hide_floats_except(Some(fid), &anims);
                         if let Some(i) = s.floats.iter().position(|f| f.id == fid) {
                             let f = s.floats.remove(i);
                             s.floats.push(f);
@@ -198,6 +199,7 @@ impl State {
                             s.set_float_visible(top, true, &anims);
                         }
                         s.float_focus = Some(fid);
+                        self.float_hide_events(hidden);
                     }
                 }
                 self.dirty = true;

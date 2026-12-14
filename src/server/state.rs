@@ -156,6 +156,22 @@ impl Session {
         f.anim = (ms > 0 && f.spec.animate).then(|| Anim::begin(dir, ms, f.anim, Instant::now()));
     }
 
+    /// Hide every shown float except `keep`, so going from one float to
+    /// another hides the one that was up. Returns the names of those hidden.
+    pub fn hide_floats_except(&mut self, keep: Option<FloatId>, anims: &Animations) -> Vec<String> {
+        let mut hidden = Vec::new();
+        for i in 0..self.floats.len() {
+            if self.floats[i].visible && Some(self.floats[i].id) != keep {
+                self.set_float_visible(i, false, anims);
+                hidden.push(self.floats[i].name.clone());
+            }
+        }
+        if self.float_focus.is_some() && self.float_focus != keep {
+            self.float_focus = None;
+        }
+        hidden
+    }
+
     /// Whether anything in the session is dissolving.
     pub fn animating(&self) -> bool {
         !self.ghosts.is_empty() || self.floats.iter().any(|f| f.anim.is_some())
@@ -988,6 +1004,7 @@ impl State {
         let anims = self.config.animations;
         let s = self.session_mut(sid).ok_or("no such session")?;
         let found = s.floats.iter().position(|f| f.name == name && f.key == key);
+        let mut hidden = Vec::new();
         match found {
             Some(i) => {
                 let id = s.floats[i].id;
@@ -1005,12 +1022,8 @@ impl State {
                         s.float_focus = None;
                     }
                     FloatOp::Toggle | FloatOp::Show => {
-                        // Only one instance of a named float is visible at a time.
-                        for j in 0..s.floats.len() {
-                            if s.floats[j].name == name && s.floats[j].id != id {
-                                s.set_float_visible(j, false, &anims);
-                            }
-                        }
+                        // One float at a time: the one that was up goes.
+                        hidden = s.hide_floats_except(Some(id), &anims);
                         let f = s.floats.remove(i);
                         s.floats.push(f);
                         let top = s.floats.len() - 1;
@@ -1019,6 +1032,7 @@ impl State {
                     }
                 }
                 let shown = s.floats.iter().any(|f| f.id == id && f.visible);
+                self.float_hide_events(hidden);
                 self.jobs.push(Job::Event {
                     name: if shown { "float_show" } else { "float_hide" },
                     payload: json!({ "float": name }),
@@ -1030,9 +1044,21 @@ impl State {
                 if mode == FloatOp::Hide {
                     return Ok(false);
                 }
+                hidden = s.hide_floats_except(None, &anims);
+                self.float_hide_events(hidden);
                 self.open_float(sid, name.to_string(), key, spec, cwd, None)?;
                 Ok(true)
             }
+        }
+    }
+
+    /// Tell the config about floats that were hidden to make way.
+    pub fn float_hide_events(&mut self, names: Vec<String>) {
+        for name in names {
+            self.jobs.push(Job::Event {
+                name: "float_hide",
+                payload: json!({ "float": name }),
+            });
         }
     }
 

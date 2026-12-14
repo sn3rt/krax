@@ -28,7 +28,8 @@ krax.keys["alt+p"] = function(ctx)
 end
 
 -- Floats: named popups. Hiding one keeps its program running; toggling it
--- back shows it exactly as it was. `per_cwd` keeps one instance per directory.
+-- back shows it exactly as it was. One is up at a time: showing another hides
+-- the one that was up. `per_cwd` keeps one instance per directory.
 krax.floats.fex = { command = "fex", cwd = "pane", per_cwd = true, width = 90, height = 85 }
 krax.floats.claude = { command = "claude", cwd = "pane", per_cwd = true, width = 90, height = 90, title = "claude" }
 krax.floats.lazygit = { command = "lazygit", cwd = "pane", width = 95, height = 95 }

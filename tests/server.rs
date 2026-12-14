@@ -552,3 +552,56 @@ krax.floats.quick = { command = "echo QUICK-FLOAT; sleep 2", title = "quickfloat
         !s.contains("QUICK-FLOAT") && !shows_pieces(&s)
     });
 }
+
+/// Going from one float to another hides the one that was up; an ad-hoc
+/// float (a picker a program opens) still goes on top of it.
+#[test]
+fn switching_floats_hides_the_one_that_was_up() {
+    let k = Krax::new("switch");
+    let dir = k.root.join("config").join("krax");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("init.lua"),
+        r#"local krax = require("krax")
+krax.floats.one = { command = "sleep 60" }
+krax.floats.two = { command = "sleep 60" }
+"#,
+    )
+    .unwrap();
+    assert!(
+        k.run("main", &["new", "-d", "-s", "work", "--", "/bin/sh"])
+            .status
+            .success()
+    );
+    let shown = || -> Vec<String> {
+        k.result("main", "floats", &[])
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["visible"] == json!(true))
+            .map(|f| f["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let toggle = |name: &str| k.result("main", "float_toggle", &[json!(name), json!("work")]);
+
+    assert_eq!(toggle("one"), json!(true));
+    assert_eq!(shown(), ["one"]);
+    // A float that does not exist yet: spawned, and the other one goes.
+    assert_eq!(toggle("two"), json!(true));
+    assert_eq!(shown(), ["two"]);
+    // One that already runs: shown again, and the other one goes.
+    assert_eq!(toggle("one"), json!(true));
+    assert_eq!(shown(), ["one"]);
+    // Toggling the one that is up hides it, leaving none.
+    assert_eq!(toggle("one"), json!(false));
+    assert!(shown().is_empty());
+
+    // An ad-hoc float opens on top without hiding anything.
+    toggle("two");
+    let out = k.run("main", &["float", "-t", "work", "--", "sleep", "60"]);
+    assert!(out.status.success());
+    let mut now = shown();
+    now.sort();
+    assert_eq!(now.len(), 2, "{now:?}");
+    assert!(now.contains(&"two".to_string()));
+}
