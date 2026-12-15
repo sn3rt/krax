@@ -2,6 +2,7 @@
 //! keybindings trigger.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -12,7 +13,10 @@ use super::state::{
 };
 use crate::config::{Action, Binding, SplitKind};
 use crate::keys::{Chord, KeyCode, KeyEvent, KeyKind, Mods};
-use crate::proto::{ClientMsg, MouseEvent, MouseKind, ServerMsg};
+use crate::proto::{ClientMsg, MouseButton, MouseEvent, MouseKind, ServerMsg};
+
+/// Clicks this close together count as a double or triple click (forn's).
+const MULTI_CLICK: Duration = Duration::from_millis(350);
 
 impl State {
     pub fn client_msg(&mut self, cid: ClientId, msg: ClientMsg) {
@@ -117,6 +121,10 @@ impl State {
             return;
         }
         if let Some(p) = self.panes.get_mut(&pane) {
+            // Typing drops a mouse selection, as in forn.
+            if ev.kind != KeyKind::Release {
+                p.term.clear_selection();
+            }
             p.term.scroll_bottom();
             let bytes = p.term.encode_key(ev);
             p.pty.write(&bytes);
@@ -138,7 +146,12 @@ impl State {
         let sid = c.session;
         let Some(s) = self.session(sid) else { return };
         let pane = s.focused_pane();
+        self.paste_into(pane, text);
+    }
+
+    fn paste_into(&mut self, pane: PaneId, text: &str) {
         if let Some(p) = self.panes.get_mut(&pane) {
+            p.term.clear_selection();
             p.term.scroll_bottom();
             let bytes = p.term.encode_paste(text);
             p.pty.write(&bytes);
@@ -288,6 +301,13 @@ impl State {
             }
             Action::Scroll => {
                 self.enter_scroll(cid);
+                Ok(())
+            }
+            Action::Copy => {
+                let pane = self.session(sid).map(|s| s.focused_pane());
+                if !pane.is_some_and(|p| self.copy_selection(cid, p)) {
+                    self.set_message(cid, "nothing selected");
+                }
                 Ok(())
             }
             Action::Reload => {
@@ -854,6 +874,15 @@ impl State {
         let sid = c.session;
         let crows = c.rows;
         let area_y = self.area_y();
+        // A selection being dragged follows the mouse anywhere, even out of
+        // its pane, and ends when the left button comes up.
+        if let Some(pane) = c.selecting
+            && (ev.kind == MouseKind::Drag
+                || ev.kind == MouseKind::Up && ev.button == MouseButton::Left)
+        {
+            self.drag_selection(cid, sid, pane, ev, area_y);
+            return;
+        }
         let status_row = if self.config.status.enabled {
             Some(if area_y == 1 { 0 } else { crows - 1 })
         } else {
@@ -892,6 +921,10 @@ impl State {
             if let Some(c) = self.clients.get_mut(&cid) {
                 c.mouse_pane = Some(pane);
                 c.mouse_buttons = c.mouse_buttons.saturating_add(1);
+                // Another button in between breaks a double click.
+                if ev.button != MouseButton::Left {
+                    c.clicks = None;
+                }
             }
         }
         if ev.kind == MouseKind::Up
@@ -919,6 +952,14 @@ impl State {
             return;
         }
         match ev.kind {
+            MouseKind::Down if ev.button == MouseButton::Left => {
+                self.start_selection(cid, pane, lx, ly, ev.mods.alt());
+            }
+            MouseKind::Down if ev.button == MouseButton::Middle => {
+                if let Some(text) = self.last_copy.clone() {
+                    self.paste_into(pane, &text);
+                }
+            }
             MouseKind::ScrollUp | MouseKind::ScrollDown => {
                 let up = ev.kind == MouseKind::ScrollUp;
                 if p.term.is_alt_screen() {
@@ -953,6 +994,92 @@ impl State {
             .into_iter()
             .find(|(_, r)| r.contains(col, row))
             .map(|(id, r)| (id, (r.x, r.y)))
+    }
+
+    /// A left press in a pane with no mouse program: one click starts a
+    /// selection, two select the word under it, three the line.
+    fn start_selection(&mut self, cid: ClientId, pane: PaneId, x: u16, y: u16, block: bool) {
+        let now = Instant::now();
+        let Some(c) = self.clients.get_mut(&cid) else {
+            return;
+        };
+        let n = match c.clicks {
+            Some((at, p, n)) if p == pane && now.duration_since(at) <= MULTI_CLICK => n % 3 + 1,
+            _ => 1,
+        };
+        c.clicks = Some((now, pane, n));
+        c.selecting = Some(pane);
+        // One selection per client: starting one drops any in another pane.
+        let old = c.selection.replace(pane).filter(|&p| p != pane);
+        if let Some(p) = old.and_then(|p| self.panes.get_mut(&p)) {
+            p.term.clear_selection();
+        }
+        if let Some(p) = self.panes.get_mut(&pane) {
+            match n {
+                1 => p.term.begin_selection(x, y, block),
+                2 => p.term.select_word_at(x, y),
+                _ => p.term.select_line_at(x, y),
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// The mouse moved or came up while selecting: stretch the selection to
+    /// it, kept inside the pane, and copy it on release.
+    fn drag_selection(
+        &mut self,
+        cid: ClientId,
+        sid: SessionId,
+        pane: PaneId,
+        ev: MouseEvent,
+        area_y: u16,
+    ) {
+        if ev.kind == MouseKind::Up {
+            if let Some(c) = self.clients.get_mut(&cid) {
+                c.selecting = None;
+                c.mouse_buttons = c.mouse_buttons.saturating_sub(1);
+                if c.mouse_buttons == 0 {
+                    c.mouse_pane = None;
+                }
+            }
+            if self.config.selection.copy_on_select {
+                self.copy_selection(cid, pane);
+            }
+            return;
+        }
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        let Some((ox, oy)) = self.pane_origin(sid, pane) else {
+            return;
+        };
+        let Some(p) = self.panes.get_mut(&pane) else {
+            return;
+        };
+        let (pw, ph) = (p.term.cols(), p.term.rows());
+        let x = ev.col.saturating_sub(ox).min(pw.saturating_sub(1));
+        let y = ev
+            .row
+            .saturating_sub(area_y)
+            .saturating_sub(oy)
+            .min(ph.saturating_sub(1));
+        p.term.update_selection(x, y);
+        self.dirty = true;
+    }
+
+    /// Copy `pane`'s selection to the clipboard of `cid`'s terminal (OSC 52).
+    /// Whether there was anything to copy.
+    pub fn copy_selection(&mut self, cid: ClientId, pane: PaneId) -> bool {
+        let Some(text) = self.panes.get(&pane).and_then(|p| p.term.selected_text()) else {
+            return false;
+        };
+        if let Some(c) = self.clients.get_mut(&cid) {
+            c.passthrough
+                .extend_from_slice(format!("\x1b]52;c;{}\x07", base64(text.as_bytes())).as_bytes());
+        }
+        self.last_copy = Some(text);
+        self.set_message(cid, "copied");
+        true
     }
 
     fn pane_origin(&self, sid: SessionId, pane: PaneId) -> Option<(u16, u16)> {

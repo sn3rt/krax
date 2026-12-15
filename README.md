@@ -50,7 +50,7 @@ No prefix: Alt chords act directly, everything else goes to the focused pane.
 
 - **Picker:** `j`/`k` move, `enter` switches, `n` new, `r` rename, `x` kill, `q` closes.
 - **Scroll mode:** `j`/`k` and `ctrl+d`/`u`/`f`/`b` move, `g`/`G` go to the top or bottom, `[`/`]` jump between prompts. Press `v` to mark, then `y` or `enter` to copy over OSC 52. `q` exits.
-- **Mouse:** click focuses or picks a tab, and the wheel scrolls. If the program asked for the mouse, events go to it.
+- **Mouse:** click focuses or picks a tab, and the wheel scrolls. Drag to select text and copy it, as in forn: see [Selecting text](#selecting-text). If the program asked for the mouse, events go to it.
 
 ## Config
 
@@ -86,6 +86,27 @@ krax.on.pane_exit(function(ev) end)              -- attach, detach, session_crea
   - modules under `lua/` are `require`d;
   - `pack/*/start/*` and `after/` work as in neovim.
   - `--no-plugins` turns them all off.
+
+## Selecting text
+
+Selecting works the way it does in forn, but inside each pane:
+
+- **Drag** to select. The selection stays in its pane, even if you drag past
+  the pane's edge. **Alt+drag** selects a block of columns.
+- **Double-click** selects a word and **triple-click** a line.
+- **Let go** and it is copied to the clipboard of the terminal you attach
+  from (OSC 52) and the status bar says `copied`.
+- **Middle-click** pastes the last text you copied in krax.
+- **Typing** clears the selection.
+
+A program that asked for the mouse (fex, an editor, claude) gets the mouse
+instead. **Shift+drag** leaves krax out entirely: forn or kitty select
+across the whole window, as they would without krax.
+
+```lua
+krax.selection = { copy_on_select = true, bg = "#33467c" }  -- forn's defaults; fg unset keeps the text's colour
+krax.keys["alt+shift+y"] = krax.action.copy()                -- copy by key, e.g. with copy_on_select = false
+```
 
 ## Float animations
 

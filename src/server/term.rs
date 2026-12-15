@@ -233,6 +233,12 @@ pub struct Term {
     cache: Vec<Cell>,
     cursor: PaneCursor,
     force: bool,
+    /// Where a mouse selection started (viewport column, row), while dragging.
+    sel_anchor: Option<(u16, u16)>,
+    sel_rect: bool,
+    /// The selected columns of each viewport row (inclusive), as of the last
+    /// [`Term::refresh`].
+    sel_rows: Vec<Option<(u16, u16)>>,
     /// Bumped whenever the cached cells or cursor change.
     pub generation: u64,
 }
@@ -316,6 +322,9 @@ impl Term {
                 blink: false,
             },
             force: true,
+            sel_anchor: None,
+            sel_rect: false,
+            sel_rows: vec![None; rows as usize],
             generation: 0,
         })
     }
@@ -371,6 +380,7 @@ impl Term {
         self.size.set((cols, rows));
         self.cell.set(cell);
         self.cache = vec![Cell::default(); cols as usize * rows as usize];
+        self.sel_rows = vec![None; rows as usize];
         self.force = true;
     }
 
@@ -434,6 +444,100 @@ impl Term {
         self.force = true;
     }
 
+    // ------------------------------------------------------------ selection
+    // Mouse selection, as forn does it: libghostty keeps the selection and
+    // reads it out; krax only says where it starts and ends.
+
+    fn viewport_ref(&self, col: u16, row: u16) -> Option<libghostty_vt::grid_ref::GridRef<'_>> {
+        self.terminal
+            .grid_ref(Point::Viewport(Coordinate {
+                x: col.min(self.cols - 1),
+                y: row.min(self.rows - 1) as u32,
+            }))
+            .ok()
+    }
+
+    /// Start a selection at a cell; `rect` selects a block of columns.
+    pub fn begin_selection(&mut self, col: u16, row: u16, rect: bool) {
+        self.sel_anchor = Some((col, row));
+        self.sel_rect = rect;
+        let _ = self.terminal.set_selection(None);
+        self.force = true;
+    }
+
+    /// Stretch the selection started by [`Term::begin_selection`] to a cell.
+    pub fn update_selection(&mut self, col: u16, row: u16) {
+        let Some((ax, ay)) = self.sel_anchor else {
+            return;
+        };
+        if let (Some(start), Some(end)) = (self.viewport_ref(ax, ay), self.viewport_ref(col, row)) {
+            let sel = self.terminal.select(start, end, self.sel_rect);
+            let _ = self.terminal.set_selection(Some(sel));
+            self.force = true;
+        }
+    }
+
+    /// Select the word under a cell (a double click).
+    pub fn select_word_at(&mut self, col: u16, row: u16) {
+        self.sel_anchor = None;
+        if let Some(gr) = self.viewport_ref(col, row)
+            && let Ok(Some(sel)) = self.terminal.select_word(gr).finish()
+        {
+            let _ = self.terminal.set_selection(Some(sel));
+            self.force = true;
+        }
+    }
+
+    /// Select the line under a cell, stopping at a shell prompt (a triple click).
+    pub fn select_line_at(&mut self, col: u16, row: u16) {
+        self.sel_anchor = None;
+        if let Some(gr) = self.viewport_ref(col, row)
+            && let Ok(Some(sel)) = self
+                .terminal
+                .select_line(gr)
+                .with_semantic_prompt_boundary(true)
+                .finish()
+        {
+            let _ = self.terminal.set_selection(Some(sel));
+            self.force = true;
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.terminal.selection().ok().flatten().is_some()
+    }
+
+    /// Drop the selection. Does nothing (and forces no redraw) without one.
+    pub fn clear_selection(&mut self) {
+        let had = self.sel_anchor.take().is_some() || self.has_selection();
+        if had {
+            let _ = self.terminal.set_selection(None);
+            self.force = true;
+        }
+    }
+
+    /// The selected text, as plain UTF-8 with soft wraps joined.
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.terminal.selection().ok()??;
+        let mut f = Formatter::new(&self.terminal).ok()?;
+        f.set_format(Format::Plain)
+            .ok()?
+            .set_unwrap(true)
+            .ok()?
+            .set_trim(true)
+            .ok()?
+            .set_selection(Some(sel))
+            .ok()?;
+        let bytes = f.format_alloc(None).ok()?;
+        (!bytes.is_empty()).then(|| String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// The selected columns of viewport row `y` (inclusive), as of the last
+    /// [`Term::refresh`].
+    pub fn selected_in(&self, y: u16) -> Option<(u16, u16)> {
+        self.sel_rows.get(y as usize).copied().flatten()
+    }
+
     /// Pull the latest screen into the cell cache. Returns whether anything changed.
     pub fn refresh(&mut self) -> bool {
         let Ok(snapshot) = self.render_state.update(&self.terminal) else {
@@ -490,6 +594,9 @@ impl Term {
             if y >= self.rows as usize {
                 break;
             }
+            // The selection is pinned to the text, so it moves with output
+            // and scrolling: read it for every row, dirty or not.
+            self.sel_rows[y] = row.selection().ok().flatten().map(|r| (r.start_x, r.end_x));
             if full || row.dirty().unwrap_or(true) {
                 let base = y * cols;
                 for c in &mut self.cache[base..base + cols] {
@@ -1162,6 +1269,76 @@ mod tests {
         assert!(replies.contains("11;rgb:1a1a/1b1b/2626"), "{replies:?}");
         assert!(replies.contains("10;rgb:c0c0/caca/f5f5"), "{replies:?}");
         assert!(replies.contains("4;1;rgb:f7f7/7676/8e8e"), "{replies:?}");
+    }
+
+    fn term_with(cols: u16, rows: u16, text: &[u8]) -> Term {
+        let mut t = Term::new(cols, rows, 100, super::super::pty::DEFAULT_CELL, true).unwrap();
+        t.write(text);
+        t.refresh();
+        t
+    }
+
+    #[test]
+    fn a_dragged_selection_reads_back_as_text() {
+        let mut t = term_with(20, 3, b"hello world\r\nsecond line");
+        t.begin_selection(6, 0, false);
+        t.update_selection(5, 1);
+        assert_eq!(t.selected_text().as_deref(), Some("world\nsecond"));
+        t.refresh();
+        assert_eq!(
+            t.selected_in(0),
+            Some((6, 19)),
+            "to the end of the first row"
+        );
+        assert_eq!(t.selected_in(1), Some((0, 5)));
+        assert_eq!(t.selected_in(2), None);
+
+        t.clear_selection();
+        assert_eq!(t.selected_text(), None);
+        t.refresh();
+        assert_eq!(t.selected_in(0), None, "the highlight goes with it");
+    }
+
+    #[test]
+    fn a_click_alone_selects_nothing() {
+        let mut t = term_with(20, 2, b"hello");
+        t.begin_selection(1, 0, false);
+        assert!(!t.has_selection());
+        assert_eq!(t.selected_text(), None);
+    }
+
+    #[test]
+    fn double_and_triple_clicks_take_a_word_and_a_line() {
+        let mut t = term_with(30, 2, b"echo select-me please");
+        t.select_word_at(7, 0);
+        assert_eq!(t.selected_text().as_deref(), Some("select-me"));
+        t.select_line_at(2, 0);
+        assert_eq!(t.selected_text().as_deref(), Some("echo select-me please"));
+    }
+
+    #[test]
+    fn a_block_selection_keeps_to_its_columns() {
+        let mut t = term_with(20, 3, b"left-1 | right-1\r\nleft-2 | right-2");
+        t.begin_selection(0, 0, true);
+        t.update_selection(5, 1);
+        let text = t.selected_text().unwrap();
+        assert_eq!(text, "left-1\nleft-2");
+        t.refresh();
+        assert_eq!(t.selected_in(0), Some((0, 5)));
+        assert_eq!(t.selected_in(1), Some((0, 5)));
+    }
+
+    #[test]
+    fn the_selection_stays_on_its_text_as_output_scrolls() {
+        let mut t = term_with(20, 3, b"one\r\ntwo\r\nthree");
+        t.select_word_at(0, 1);
+        t.refresh();
+        assert_eq!(t.selected_in(1), Some((0, 2)));
+        t.write(b"\r\nfour");
+        t.refresh();
+        assert_eq!(t.selected_text().as_deref(), Some("two"));
+        assert_eq!(t.selected_in(0), Some((0, 2)), "moved up with 'two'");
+        assert_eq!(t.selected_in(1), None);
     }
 
     #[test]

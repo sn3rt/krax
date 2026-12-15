@@ -29,6 +29,8 @@ pub enum Action {
     TabSelect(usize),
     TabRename,
     TabClose,
+    /// Copy the focused pane's mouse selection to the clipboard.
+    Copy,
     FloatToggle(String),
     FloatShow(String),
     FloatHide(String),
@@ -62,6 +64,7 @@ impl Action {
             Action::TabSelect(_) => "tab.select",
             Action::TabRename => "tab.rename",
             Action::TabClose => "tab.close",
+            Action::Copy => "copy",
             Action::FloatToggle(_) => "float.toggle",
             Action::FloatShow(_) => "float.show",
             Action::FloatHide(_) => "float.hide",
@@ -123,6 +126,7 @@ impl Action {
             "detach" => Action::Detach,
             "lock" => Action::Lock,
             "scroll" => Action::Scroll,
+            "copy" => Action::Copy,
             "reload" => Action::Reload,
             "send" => Action::Send(arg.ok_or("send needs text")?.to_string()),
             other => return Err(format!("unknown action '{other}'")),
@@ -220,6 +224,28 @@ impl Default for StatusConfig {
     }
 }
 
+/// Selecting text with the mouse (`krax.selection`), as forn does it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectionConfig {
+    /// Copy to the clipboard as soon as the mouse button comes up.
+    pub copy_on_select: bool,
+    /// The background selected text gets.
+    pub bg: Color,
+    /// The colour selected text gets; `None` keeps its own.
+    pub fg: Option<Color>,
+}
+
+impl Default for SelectionConfig {
+    fn default() -> Self {
+        // forn's own selection colours.
+        SelectionConfig {
+            copy_on_select: true,
+            bg: Color::Rgb(0x33, 0x46, 0x7c),
+            fg: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BorderConfig {
     pub active: Color,
@@ -311,6 +337,7 @@ pub struct Config {
     /// terminals that support kitty graphics).
     pub images: bool,
     pub animations: Animations,
+    pub selection: SelectionConfig,
     pub border: BorderConfig,
     pub status: StatusConfig,
     pub keys: HashMap<Chord, Binding>,
@@ -326,6 +353,7 @@ impl Default for Config {
             mouse: true,
             images: true,
             animations: Animations::default(),
+            selection: SelectionConfig::default(),
             border: BorderConfig::default(),
             status: StatusConfig::default(),
             keys: default_keys(),

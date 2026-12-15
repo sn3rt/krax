@@ -41,6 +41,11 @@ krax.floats.lazygit = { command = "lazygit", cwd = "pane", width = 95, height = 
 -- `animate = false` always appears and goes at once.
 krax.animations = { show = 360, hide = 380, style = "rain" }
 
+-- Drag to select text in a pane, as in forn: it is copied when you let go,
+-- and a middle click pastes it. Double-click takes a word, triple-click a
+-- line, alt+drag a block.
+krax.selection = { copy_on_select = true, bg = "#33467c" }
+
 -- Status bar.
 krax.status.position = "bottom"
 krax.status.style = { bg = "#1a1b26", fg = "#a9b1d6" }

@@ -249,6 +249,13 @@ pub struct Client {
     /// Pane that received the last mouse press (drags go there too).
     pub mouse_pane: Option<PaneId>,
     pub mouse_buttons: u8,
+    /// The pane a left-button selection is being dragged in.
+    pub selecting: Option<PaneId>,
+    /// The pane holding this client's selection, if any.
+    pub selection: Option<PaneId>,
+    /// The last left click — when, where, and how many in a row — for
+    /// double and triple clicks.
+    pub clicks: Option<(Instant, PaneId, u8)>,
     /// Status bar tab hit regions from the last frame: `(x0, x1, tab index)`.
     pub tab_hits: Vec<(u16, u16, usize)>,
     /// The client's terminal shows kitty graphics.
@@ -297,6 +304,9 @@ pub struct State {
     /// The most recently attached client's terminal colours, which panes
     /// report to their programs (OSC 10/11/4).
     pub host_colors: Option<HostColors>,
+    /// The text last copied with the mouse, for middle-click paste (krax
+    /// can write the outer clipboard but not read it back).
+    pub last_copy: Option<String>,
 }
 
 impl State {
@@ -321,6 +331,7 @@ impl State {
             cell_px: DEFAULT_CELL,
             image_ids: ImageIds::default(),
             host_colors: None,
+            last_copy: None,
         }
     }
 

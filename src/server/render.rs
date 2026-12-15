@@ -17,7 +17,7 @@ use super::state::{
     Client, ClientId, Float, Ghost, Job, Mode, PickerEntry, Segment, SessionId, State, float_rect,
     tab_rects,
 };
-use crate::config::{Animations, StatusPosition};
+use crate::config::{Animations, SelectionConfig, StatusPosition};
 use crate::proto::{AttachTarget, Hello, ServerMsg};
 
 const MESSAGE_TTL: Duration = Duration::from_secs(3);
@@ -86,6 +86,9 @@ impl State {
                 status_right: None,
                 mouse_pane: None,
                 mouse_buttons: 0,
+                selecting: None,
+                selection: None,
+                clicks: None,
                 tab_hits: Vec::new(),
                 graphics: hello.graphics,
                 colors: hello.colors,
@@ -243,7 +246,8 @@ impl State {
         for (pid, r) in &rects {
             if let Some(p) = self.panes.get(pid) {
                 let img = graphics.then_some((&self.image_ids, *pid));
-                blit(&mut grid, &p.term, *r, area_y, img, &mut uses);
+                let sel = &self.config.selection;
+                blit(&mut grid, &p.term, *r, area_y, img, sel, &mut uses);
             }
         }
         let border = &self.config.border;
@@ -498,7 +502,8 @@ impl State {
         draw_box(grid, r, dy, Style::fg(color), &title, focused);
         if let Some(p) = self.panes.get(&f.pane) {
             let img = graphics.then_some((&self.image_ids, f.pane));
-            blit(grid, &p.term, inner_rect(r), dy, img, uses);
+            let sel = &self.config.selection;
+            blit(grid, &p.term, inner_rect(r), dy, img, sel, uses);
         }
     }
 
@@ -720,11 +725,13 @@ fn blit(
     r: Rect,
     dy: u16,
     img: ImageCtx<'_>,
+    sel: &SelectionConfig,
     uses: &mut HashSet<ImageUse>,
 ) {
     let w = r.w.min(term.cols());
     let h = r.h.min(term.rows());
     for y in 0..h {
+        let selected = term.selected_in(y);
         let mut left: Option<LeftPlaceholder> = None;
         let mut x = 0;
         while x < w {
@@ -741,11 +748,19 @@ fn blit(
                 continue;
             }
             left = None;
-            if cell.width == 2 && x + 1 >= w {
-                grid.set(r.x + x, r.y + dy + y, Cell::blank(cell.style));
+            let mut out = if cell.width == 2 && x + 1 >= w {
+                Cell::blank(cell.style)
             } else {
-                grid.set(r.x + x, r.y + dy + y, cell.clone());
+                cell.clone()
+            };
+            if selected.is_some_and(|(a, b)| (a..=b).contains(&x)) {
+                out.style.attrs &= !attr::INVERSE;
+                out.style.bg = sel.bg;
+                if let Some(fg) = sel.fg {
+                    out.style.fg = fg;
+                }
             }
+            grid.set(r.x + x, r.y + dy + y, out);
             x += cell.width.max(1) as u16;
         }
     }

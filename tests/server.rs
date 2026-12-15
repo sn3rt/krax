@@ -605,3 +605,72 @@ krax.floats.two = { command = "sleep 60" }
     assert_eq!(now.len(), 2, "{now:?}");
     assert!(now.contains(&"two".to_string()));
 }
+
+/// Dragging over text in a pane selects it, copies it on release and a
+/// middle click pastes it; a double click takes a word — like forn.
+#[test]
+fn dragging_selects_and_copies_text_like_forn() {
+    let k = Krax::new("select");
+    assert!(
+        k.run("inner", &["new", "-d", "-s", "work", "--", "/bin/sh"])
+            .status
+            .success()
+    );
+    let attach = format!(
+        "XDG_RUNTIME_DIR={} exec {BIN} -f -L inner attach -t work",
+        k.root.join("rt").display()
+    );
+    assert!(
+        k.run(
+            "outer",
+            &["new", "-d", "-s", "host", "--", "/bin/sh", "-c", &attach]
+        )
+        .status
+        .success()
+    );
+    k.wait_for("client attached", || {
+        k.result("inner", "sessions", &[])[0]["attached"] == json!(1)
+    });
+    assert!(
+        k.run("inner", &["send", "echo pick these words\r"])
+            .status
+            .success()
+    );
+    // Where the output line is on the client's screen (1-based, as SGR
+    // mouse reports count).
+    let mut at = None;
+    k.wait_for("the text to select", || {
+        at = k.screen("outer").lines().enumerate().find_map(|(r, l)| {
+            (l.trim_end() == "pick these words").then_some((1u16, r as u16 + 1))
+        });
+        at.is_some()
+    });
+    let (x, y) = at.unwrap();
+    let mouse = |bytes: String| assert!(k.run("outer", &["send", &bytes]).status.success());
+    let prompt_shows = |text: &str| {
+        k.screen("inner")
+            .lines()
+            .any(|l| l.trim_end() == format!("$ {text}"))
+    };
+
+    // Press on the first letter, drag to the last, let go.
+    let end = x + 15;
+    mouse(format!(
+        "\x1b[<0;{x};{y}M\x1b[<32;{};{y}M\x1b[<32;{end};{y}M\x1b[<0;{end};{y}m",
+        x + 5
+    ));
+    k.wait_for("copied", || k.screen("outer").contains("copied"));
+    // A middle click types what was copied.
+    mouse(format!("\x1b[<1;{x};{y}M\x1b[<1;{x};{y}m"));
+    k.wait_for("the paste", || prompt_shows("pick these words"));
+
+    // A double click on "these" takes just that word.
+    assert!(k.run("inner", &["send", "\x15"]).status.success());
+    std::thread::sleep(Duration::from_millis(400));
+    let w = x + 5;
+    mouse(format!(
+        "\x1b[<0;{w};{y}M\x1b[<0;{w};{y}m\x1b[<0;{w};{y}M\x1b[<0;{w};{y}m"
+    ));
+    mouse(format!("\x1b[<1;{w};{y}M\x1b[<1;{w};{y}m"));
+    k.wait_for("the word pasted", || prompt_shows("these"));
+}

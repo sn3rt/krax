@@ -24,7 +24,8 @@ use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, UserData, UserDataMeth
 use serde_json::Value as Json;
 
 use crate::config::{
-    Action, AnimStyle, Animations, Binding, Config, FloatCwd, FloatSpec, StatusPosition,
+    Action, AnimStyle, Animations, Binding, Config, FloatCwd, FloatSpec, SelectionConfig,
+    StatusPosition,
 };
 use crate::keys::Chord;
 use crate::server::api::REMOTE_VERBS;
@@ -42,6 +43,7 @@ const KNOWN_KEYS: &[&str] = &[
     "mouse",
     "images",
     "animations",
+    "selection",
     "border",
     "status",
     "keys",
@@ -443,6 +445,15 @@ fn read_config(lua: &Lua, warnings: &mut Vec<String>) -> Result<Config, String> 
         )),
     }
 
+    match krax.get::<Value>("selection").map_err(lua_err)? {
+        Value::Nil => {}
+        Value::Table(t) => read_selection(&t, &mut cfg.selection, warnings),
+        other => warnings.push(format!(
+            "krax.selection: expected a table, got {}",
+            other.type_name()
+        )),
+    }
+
     if let Some(border) = krax.get::<Option<Table>>("border").map_err(lua_err)? {
         if let Some(c) = color_field(&border, "active", warnings) {
             cfg.border.active = c;
@@ -641,6 +652,61 @@ fn float_from_table(t: &Table) -> Result<FloatSpec, String> {
 
 /// `krax.animations = { show = ms, hide = ms, style = "rain", colors = {…} }`;
 /// anything it does not name keeps its default.
+fn read_selection(t: &Table, sel: &mut SelectionConfig, warnings: &mut Vec<String>) {
+    for pair in t.pairs::<Value, Value>() {
+        let Ok((k, v)) = pair else { continue };
+        let key = match &k {
+            Value::String(s) => s.to_string_lossy(),
+            other => {
+                warnings.push(format!(
+                    "krax.selection: keys are names, got {}",
+                    other.type_name()
+                ));
+                continue;
+            }
+        };
+        let colour = |v: &Value, warnings: &mut Vec<String>| match v {
+            Value::String(s) => {
+                let s = s.to_string_lossy();
+                let c = Color::parse(&s);
+                if c.is_none() {
+                    warnings.push(format!("krax.selection.{key}: bad color '{s}'"));
+                }
+                c
+            }
+            other => {
+                warnings.push(format!(
+                    "krax.selection.{key}: expected a color like \"#33467c\", got {}",
+                    other.type_name()
+                ));
+                None
+            }
+        };
+        match key.as_str() {
+            "copy_on_select" => match v {
+                Value::Boolean(b) => sel.copy_on_select = b,
+                other => warnings.push(format!(
+                    "krax.selection.copy_on_select: expected true or false, got {}",
+                    other.type_name()
+                )),
+            },
+            "bg" => {
+                if let Some(c) = colour(&v, warnings) {
+                    sel.bg = c;
+                }
+            }
+            "fg" => {
+                if let Some(c) = colour(&v, warnings) {
+                    sel.fg = Some(c);
+                }
+            }
+            other => warnings.push(format!(
+                "krax.selection.{other} is not a setting; it takes copy_on_select, bg and fg"
+            )),
+        }
+    }
+}
+
 fn read_animations(t: &Table, anims: &mut Animations, warnings: &mut Vec<String>) {
     for pair in t.pairs::<Value, Value>() {
         let Ok((k, v)) = pair else { continue };
@@ -888,6 +954,45 @@ mod tests {
         );
         assert!(w.contains("krax.animations has no 'fade'"), "{w}");
         assert!(w.contains("'snow' is not a style"), "{w}");
+    }
+
+    #[test]
+    fn selection_settings_are_read_and_checked() {
+        let (_, cfg) = host_with("-- selection defaults").unwrap();
+        assert_eq!(cfg.selection, SelectionConfig::default());
+        assert!(cfg.selection.copy_on_select);
+
+        let (host, cfg) = host_with(
+            "local krax = require('krax')\nkrax.selection.copy_on_select = false\nkrax.selection.bg = '#112233'\nkrax.selection.fg = 'white'",
+        )
+        .unwrap();
+        assert!(host.warnings.is_empty(), "{:?}", host.warnings);
+        assert!(!cfg.selection.copy_on_select);
+        assert_eq!(cfg.selection.bg, Color::Rgb(0x11, 0x22, 0x33));
+        assert_eq!(cfg.selection.fg, Color::parse("white"));
+
+        let (host, cfg) = host_with(
+            "require('krax').selection = { copy_on_select = 'yes', bg = 'nope', colour = 1 }",
+        )
+        .unwrap();
+        assert_eq!(cfg.selection, SelectionConfig::default());
+        let w = host.warnings.join("\n");
+        assert!(w.contains("copy_on_select: expected true or false"), "{w}");
+        assert!(w.contains("krax.selection.bg: bad color 'nope'"), "{w}");
+        assert!(w.contains("krax.selection.colour is not a setting"), "{w}");
+    }
+
+    #[test]
+    fn copy_is_an_action() {
+        let (_, cfg) = host_with(
+            "local krax = require('krax')\nkrax.keys['alt+shift+y'] = krax.action.copy()",
+        )
+        .unwrap();
+        let chord = Chord::parse("alt+shift+y").unwrap();
+        assert!(matches!(
+            cfg.keys.get(&chord),
+            Some(Binding::Action(Action::Copy))
+        ));
     }
 
     #[test]
