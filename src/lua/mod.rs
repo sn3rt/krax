@@ -24,8 +24,8 @@ use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, UserData, UserDataMeth
 use serde_json::Value as Json;
 
 use crate::config::{
-    Action, AnimStyle, Animations, Binding, Config, FloatCwd, FloatSpec, SelectionConfig,
-    StatusPosition,
+    Action, AnimStyle, Animations, Binding, Config, FloatCwd, FloatSpec, PickerConfig,
+    SelectionConfig, StatusPosition,
 };
 use crate::keys::Chord;
 use crate::server::api::REMOTE_VERBS;
@@ -46,6 +46,7 @@ const KNOWN_KEYS: &[&str] = &[
     "selection",
     "border",
     "status",
+    "picker",
     "keys",
     "floats",
     "on",
@@ -455,12 +456,33 @@ fn read_config(lua: &Lua, warnings: &mut Vec<String>) -> Result<Config, String> 
     }
 
     if let Some(border) = krax.get::<Option<Table>>("border").map_err(lua_err)? {
-        if let Some(c) = color_field(&border, "active", warnings) {
-            cfg.border.active = c;
+        let b = &mut cfg.border;
+        for key in table_keys(&border) {
+            if !["active", "inactive", "float", "float_inactive"].contains(&key.as_str()) {
+                warnings.push(format!(
+                    "krax.border.{key} is not a setting; it takes active, inactive, float and float_inactive"
+                ));
+                continue;
+            }
+            let Some(c) = color_field(&border, &key, warnings) else {
+                continue;
+            };
+            match key.as_str() {
+                "active" => b.active = c,
+                "inactive" => b.inactive = c,
+                "float" => b.float = Some(c),
+                _ => b.float_inactive = Some(c),
+            }
         }
-        if let Some(c) = color_field(&border, "inactive", warnings) {
-            cfg.border.inactive = c;
-        }
+    }
+
+    match krax.get::<Value>("picker").map_err(lua_err)? {
+        Value::Nil => {}
+        Value::Table(t) => read_picker(&t, &mut cfg.picker, warnings),
+        other => warnings.push(format!(
+            "krax.picker: expected a table, got {}",
+            other.type_name()
+        )),
     }
 
     if let Some(status) = krax.get::<Option<Table>>("status").map_err(lua_err)? {
@@ -652,6 +674,52 @@ fn float_from_table(t: &Table) -> Result<FloatSpec, String> {
 
 /// `krax.animations = { show = ms, hide = ms, style = "rain", colors = {…} }`;
 /// anything it does not name keeps its default.
+/// The string keys of a table, sorted so warnings come out in a stable order.
+fn table_keys(t: &Table) -> Vec<String> {
+    let mut keys: Vec<String> = t
+        .pairs::<Value, Value>()
+        .filter_map(|p| match p {
+            Ok((Value::String(s), _)) => Some(s.to_string_lossy()),
+            _ => None,
+        })
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn read_picker(t: &Table, picker: &mut PickerConfig, warnings: &mut Vec<String>) {
+    for key in table_keys(t) {
+        let style = |slot: &mut Style, warnings: &mut Vec<String>| {
+            match t.get::<Value>(key.as_str()) {
+            Ok(Value::Table(st)) => *slot = style_from_table(&st, *slot),
+            Ok(other) => warnings.push(format!(
+                "krax.picker.{key}: expected a style like {{ fg = \"#c0caf5\", bold = true }}, got {}",
+                other.type_name()
+            )),
+            Err(e) => warnings.push(format!("krax.picker.{key}: {e}")),
+        }
+        };
+        match key.as_str() {
+            "border" => {
+                if let Some(c) = color_field(t, "border", warnings) {
+                    picker.border = Some(c);
+                }
+            }
+            "session" => style(&mut picker.session_style, warnings),
+            "tab" => style(&mut picker.tab_style, warnings),
+            "hint" => style(&mut picker.hint_style, warnings),
+            "selected" => {
+                let mut s = picker.selected_style.unwrap_or_default();
+                style(&mut s, warnings);
+                picker.selected_style = Some(s);
+            }
+            other => warnings.push(format!(
+                "krax.picker.{other} is not a setting; it takes border, session, tab, selected and hint"
+            )),
+        }
+    }
+}
+
 fn read_selection(t: &Table, sel: &mut SelectionConfig, warnings: &mut Vec<String>) {
     for pair in t.pairs::<Value, Value>() {
         let Ok((k, v)) = pair else { continue };
@@ -980,6 +1048,68 @@ mod tests {
         assert!(w.contains("copy_on_select: expected true or false"), "{w}");
         assert!(w.contains("krax.selection.bg: bad color 'nope'"), "{w}");
         assert!(w.contains("krax.selection.colour is not a setting"), "{w}");
+    }
+
+    #[test]
+    fn floats_get_their_own_border_colours_falling_back_to_the_panes() {
+        let (_, cfg) =
+            host_with("require('krax').border = { active = '#7aa2f7', inactive = '#414868' }")
+                .unwrap();
+        let b = &cfg.border;
+        assert_eq!(b.float_color(true), Color::Rgb(0x7a, 0xa2, 0xf7));
+        assert_eq!(b.float_color(false), Color::Rgb(0x41, 0x48, 0x68));
+
+        let (host, cfg) = host_with(
+            "local krax = require('krax')\nkrax.border.float = '#bb9af7'\nkrax.border.float_inactive = '#565f89'",
+        )
+        .unwrap();
+        assert!(host.warnings.is_empty(), "{:?}", host.warnings);
+        let b = &cfg.border;
+        assert_eq!(b.active, Color::Idx(4), "panes keep theirs");
+        assert_eq!(b.float_color(true), Color::Rgb(0xbb, 0x9a, 0xf7));
+        assert_eq!(b.float_color(false), Color::Rgb(0x56, 0x5f, 0x89));
+
+        let (host, cfg) =
+            host_with("require('krax').border = { floats = 'red', float = 'nope' }").unwrap();
+        assert_eq!(cfg.border, crate::config::BorderConfig::default());
+        let w = host.warnings.join("\n");
+        assert!(w.contains("krax.border.floats is not a setting"), "{w}");
+        assert!(w.contains("bad color 'nope' for float"), "{w}");
+    }
+
+    #[test]
+    fn the_picker_takes_its_own_colours() {
+        let (host, cfg) = host_with(
+            r##"local krax = require("krax")
+krax.picker = {
+  border = "#bb9af7",
+  session = { fg = "#c0caf5" },
+  tab = { fg = "#565f89" },
+  selected = { fg = "#1a1b26", bg = "#bb9af7", bold = true },
+  hint = { fg = "#414868", italic = true },
+}"##,
+        )
+        .unwrap();
+        assert!(host.warnings.is_empty(), "{:?}", host.warnings);
+        let p = &cfg.picker;
+        assert_eq!(p.border, Some(Color::Rgb(0xbb, 0x9a, 0xf7)));
+        assert_eq!(p.session_style.fg, Color::Rgb(0xc0, 0xca, 0xf5));
+        assert!(
+            p.session_style.attrs & attr::BOLD != 0,
+            "keeps its default bold"
+        );
+        assert_eq!(p.tab_style.fg, Color::Rgb(0x56, 0x5f, 0x89));
+        let sel = p.selected_style.unwrap();
+        assert_eq!(sel.bg, Color::Rgb(0xbb, 0x9a, 0xf7));
+        assert!(sel.attrs & attr::BOLD != 0);
+        assert!(p.hint_style.attrs & attr::ITALIC != 0);
+
+        let (host, cfg) =
+            host_with("require('krax').picker = { hint = 'grey', colour = 1 }").unwrap();
+        assert_eq!(cfg.picker, PickerConfig::default());
+        let w = host.warnings.join("\n");
+        assert!(w.contains("krax.picker.hint: expected a style"), "{w}");
+        assert!(w.contains("krax.picker.colour is not a setting"), "{w}");
     }
 
     #[test]

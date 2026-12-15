@@ -62,7 +62,7 @@ nothing. Anything it doesn't mention keeps its default.
 local krax = require("krax")
 
 krax.scrollback = 20000
-krax.border = { active = "#7aa2f7", inactive = "#414868" }
+krax.border = { active = "#7aa2f7", inactive = "#414868", float = "#bb9af7" }
 
 krax.floats.fex = { command = "fex", cwd = "pane", per_cwd = true, width = 90, height = 85 }
 krax.keys["alt+y"] = krax.action.float.toggle("fex")
@@ -86,6 +86,36 @@ krax.on.pane_exit(function(ev) end)              -- attach, detach, session_crea
   - modules under `lua/` are `require`d;
   - `pack/*/start/*` and `after/` work as in neovim.
   - `--no-plugins` turns them all off.
+
+## Colours
+
+Everything krax draws itself can take your theme's colours. A colour is
+`"#rrggbb"`, a palette index `0`–`255` as a string, or a name such as
+`"blue"`; a style is a table of `fg`, `bg`, `bold`, `italic`, `dim`,
+`underline` and `reverse`.
+
+```lua
+krax.border = {
+  active = "#7aa2f7",          -- separators around the focused pane
+  inactive = "#414868",        -- the other separators, and the dots filling space a smaller client cannot use
+  float = "#bb9af7",           -- a focused float's border and title (default: active)
+  float_inactive = "#565f89",  -- a float that is up but not focused (default: inactive)
+}
+krax.status.style = { fg = "#a9b1d6", bg = "#1a1b26" }   -- also session, tab, active_tab, mode
+krax.picker = {
+  border = "#bb9af7",                                    -- default: border.float
+  session = { fg = "#c0caf5", bold = true },
+  tab = { fg = "#565f89" },
+  selected = { fg = "#1a1b26", bg = "#bb9af7" },         -- default: the row inverted
+  hint = { fg = "#414868" },
+}
+krax.selection = { bg = "#33467c" }                      -- mouse selections and scroll-mode marks
+krax.animations = { colors = { "#bb9af7" } }             -- the rain (default: border.float)
+```
+
+Floats default to the pane colours, so a theme that sets only `active` and
+`inactive` looks as before. Setting `float` makes floats and the session
+picker stand apart from the panes.
 
 ## Selecting text
 
@@ -119,7 +149,7 @@ down, over whatever is beneath. Every run falls a little differently.
 
 ```lua
 krax.animations = { show = 360, hide = 380 }             -- milliseconds; 0 makes that direction instant
-krax.animations = { colors = { "#00ff66", "#7aa2f7" } }  -- one per column (default: border.active)
+krax.animations = { colors = { "#00ff66", "#7aa2f7" } }  -- one per column (default: border.float)
 krax.animations = { style = "dissolve" }                 -- buff's clear instead: pieces lift off and fade
 krax.animations = false                                  -- every float appears and goes at once
 krax.floats.picker = { command = "fzf", animate = false } -- just this one

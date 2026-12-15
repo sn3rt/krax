@@ -220,7 +220,7 @@ impl State {
         let pad = Cell {
             text: CompactString::const_new("·"),
             width: 1,
-            style: Style::fg(Color::Idx(8)),
+            style: Style::fg(self.config.border.inactive),
         };
         let usable_rows = c.rows.saturating_sub(self.status_rows());
         if c.cols > s.cols || usable_rows > s.rows {
@@ -270,7 +270,7 @@ impl State {
         let now = Instant::now();
         let anims = &self.config.animations;
         let colors: Vec<_> = if anims.colors.is_empty() {
-            vec![c.colors.resolve(border.active, false)]
+            vec![c.colors.resolve(border.float_color(true), false)]
         } else {
             anims
                 .colors
@@ -367,8 +367,14 @@ impl State {
                     if abs >= a && abs <= b {
                         for x in r.x..r.x + r.w {
                             if let Some(cell) = grid.get(x, r.y + area_y + vy).cloned() {
+                                // Marked lines look like a mouse selection.
                                 let mut cell = cell;
-                                cell.style.attrs ^= attr::INVERSE;
+                                let sel = &self.config.selection;
+                                cell.style.attrs &= !attr::INVERSE;
+                                cell.style.bg = sel.bg;
+                                if let Some(fg) = sel.fg {
+                                    cell.style.fg = fg;
+                                }
                                 grid.set(x, r.y + area_y + vy, cell);
                             }
                         }
@@ -488,12 +494,7 @@ impl State {
         graphics: bool,
         uses: &mut HashSet<ImageUse>,
     ) {
-        let border = &self.config.border;
-        let color = if focused {
-            border.active
-        } else {
-            border.inactive
-        };
+        let color = self.config.border.float_color(focused);
         let exited = self.panes.get(&f.pane).and_then(|p| p.exited);
         let title = match exited {
             Some(code) => format!(" {} — exited {code}, press any key ", f.title),
@@ -641,7 +642,8 @@ impl State {
         let h = list_h + 3;
         let x = (cols.saturating_sub(w)) / 2;
         let y = (rows.saturating_sub(h)) / 2;
-        let border = Style::fg(self.config.border.active);
+        let pc = &self.config.picker;
+        let border = Style::fg(pc.border.unwrap_or(self.config.border.float_color(true)));
         draw_box(grid, Rect::new(x, y, w, h), 0, border, " sessions ", true);
         let inner_w = w.saturating_sub(2);
         grid.fill(x + 1, y + 1, inner_w, h.saturating_sub(2), &Cell::default());
@@ -683,24 +685,21 @@ impl State {
                 }
             };
             let mut style = match entry {
-                PickerEntry::Session(_) => Style::default().bold(),
-                PickerEntry::Tab(..) => Style::fg(Color::Idx(7)),
+                PickerEntry::Session(_) => pc.session_style,
+                PickerEntry::Tab(..) => pc.tab_style,
             };
             let yy = y + 1 + row as u16;
             if i == p.selected {
-                style.attrs |= attr::INVERSE;
+                match pc.selected_style {
+                    Some(sel) => style = sel,
+                    None => style.attrs |= attr::INVERSE,
+                }
                 grid.fill(x + 1, yy, inner_w, 1, &Cell::blank(style));
             }
             grid.put_str(x + 1, yy, &line, style, x + 1 + inner_w);
         }
         let hint = " enter switch · n new · r rename · x kill · q close ";
-        grid.put_str(
-            x + 1,
-            y + h - 2,
-            hint,
-            Style::fg(Color::Idx(8)),
-            x + 1 + inner_w,
-        );
+        grid.put_str(x + 1, y + h - 2, hint, pc.hint_style, x + 1 + inner_w);
     }
 }
 

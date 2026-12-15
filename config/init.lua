@@ -12,7 +12,11 @@ krax.scrollback = 20000
 krax.mouse = true
 krax.images = true   -- kitty-graphics images (fex previews, kitten icat) in forn/kitty/ghostty
 
-krax.border = { active = "#7aa2f7", inactive = "#414868" }
+-- Pane separators, and floats' own borders (float and float_inactive fall
+-- back to active and inactive). The session picker and the float rain
+-- follow `float` unless krax.picker.border / krax.animations.colors say
+-- otherwise.
+krax.border = { active = "#7aa2f7", inactive = "#414868", float = "#bb9af7" }
 
 -- Keys: a keyed map over the defaults (Alt chords, no prefix).
 -- A value is an action, a function, or false to unbind a default.
@@ -36,7 +40,7 @@ krax.floats.lazygit = { command = "lazygit", cwd = "pane", width = 95, height = 
 -- krax.floats.scratch = false     -- remove the default alt+f scratch shell
 
 -- Floats come and go in Matrix rain (milliseconds; 0 = instant, or `false`
--- for none). `colors` gives each column one of them (default: the active
+-- for none). `colors` gives each column one of them (default: the float
 -- border's); `style = "dissolve"` uses buff's clear instead. A float with
 -- `animate = false` always appears and goes at once.
 krax.animations = { show = 360, hide = 380, style = "rain" }

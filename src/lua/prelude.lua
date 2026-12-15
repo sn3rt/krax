@@ -11,6 +11,7 @@ krax.status = {}
 krax.border = {}
 krax.animations = {}
 krax.selection = {}
+krax.picker = {}
 
 krax._callbacks = {}
 

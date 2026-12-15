@@ -246,10 +246,16 @@ impl Default for SelectionConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BorderConfig {
+    /// The separators around the focused pane.
     pub active: Color,
+    /// The other separators.
     pub inactive: Color,
+    /// A focused float's border and title; `None` uses `active`.
+    pub float: Option<Color>,
+    /// A float that is up but not focused; `None` uses `inactive`.
+    pub float_inactive: Option<Color>,
 }
 
 impl Default for BorderConfig {
@@ -257,6 +263,46 @@ impl Default for BorderConfig {
         BorderConfig {
             active: Color::Idx(4),
             inactive: Color::Idx(8),
+            float: None,
+            float_inactive: None,
+        }
+    }
+}
+
+impl BorderConfig {
+    /// The colour of a float's border and title.
+    pub fn float_color(&self, focused: bool) -> Color {
+        if focused {
+            self.float.unwrap_or(self.active)
+        } else {
+            self.float_inactive.unwrap_or(self.inactive)
+        }
+    }
+}
+
+/// The session picker's colours (`krax.picker`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickerConfig {
+    /// Its box; `None` uses the focused float's border colour.
+    pub border: Option<Color>,
+    /// A session's row.
+    pub session_style: Style,
+    /// A tab's row under its session.
+    pub tab_style: Style,
+    /// The highlighted row; `None` shows the row's own style inverted.
+    pub selected_style: Option<Style>,
+    /// The key hints along the bottom.
+    pub hint_style: Style,
+}
+
+impl Default for PickerConfig {
+    fn default() -> Self {
+        PickerConfig {
+            border: None,
+            session_style: Style::default().bold(),
+            tab_style: Style::fg(Color::Idx(7)),
+            selected_style: None,
+            hint_style: Style::fg(Color::Idx(8)),
         }
     }
 }
@@ -292,8 +338,8 @@ pub struct Animations {
     /// Hiding or closing.
     pub hide: u32,
     pub style: AnimStyle,
-    /// The colours the rain falls in, one per column; the active border
-    /// colour when empty.
+    /// The colours the rain falls in, one per column; the focused float's
+    /// border colour when empty.
     pub colors: Vec<Color>,
 }
 
@@ -340,6 +386,7 @@ pub struct Config {
     pub selection: SelectionConfig,
     pub border: BorderConfig,
     pub status: StatusConfig,
+    pub picker: PickerConfig,
     pub keys: HashMap<Chord, Binding>,
     pub floats: BTreeMap<String, FloatSpec>,
 }
@@ -356,6 +403,7 @@ impl Default for Config {
             selection: SelectionConfig::default(),
             border: BorderConfig::default(),
             status: StatusConfig::default(),
+            picker: PickerConfig::default(),
             keys: default_keys(),
             floats: default_floats(),
         }
