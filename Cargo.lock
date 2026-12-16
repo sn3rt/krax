@@ -397,8 +397,8 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kine"
-version = "0.1.1"
-source = "git+https://github.com/sn3rt/kine?tag=v0.1.1#35710b563d80bb64ccbbeab6e28dfb5fa5836edb"
+version = "0.1.2"
+source = "git+https://github.com/sn3rt/kine?tag=v0.1.2#66e521201de80959ef277aa4ad25741d60ba7199"
 
 [[package]]
 name = "krax"
