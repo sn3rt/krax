@@ -1,11 +1,12 @@
 //! Turning cell colours into RGB, for effects that blend them (the float
-//! dissolve). Palette entries and the default colours come from the outer
+//! animations). Palette entries and the default colours come from the outer
 //! terminal when it answered OSC 10/11/4 at attach, else from fallbacks.
+//! Blending, distance and X11 parsing are kine's, shared with the family.
 
 use super::grid::Color;
 use crate::proto::HostColors;
 
-pub type Rgb = [u8; 3];
+pub use kine::color::Rgb8 as Rgb;
 
 /// Used when the terminal would not say.
 pub const FALLBACK_FG: Rgb = [0xdc, 0xdf, 0xe4];
@@ -72,44 +73,6 @@ impl HostColors {
     }
 }
 
-/// `a` moved `t` (0..=1) of the way to `b`.
-pub fn lerp(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    let t = t.clamp(0.0, 1.0);
-    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    [m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2])]
-}
-
-/// Squared distance, to tell when a colour has faded into another.
-pub fn dist_sq(a: Rgb, b: Rgb) -> u32 {
-    let d = |x: u8, y: u8| (x as i32 - y as i32).pow(2) as u32;
-    d(a[0], b[0]) + d(a[1], b[1]) + d(a[2], b[2])
-}
-
-/// Parse an X11 colour reply value: `rgb:R/G/B` with 1–4 hex digits per
-/// component, or `#rrggbb`.
-pub fn parse_x11(spec: &str) -> Option<Rgb> {
-    if let Some(rest) = spec.strip_prefix("rgb:") {
-        let mut out = [0u8; 3];
-        let mut parts = rest.split('/');
-        for slot in &mut out {
-            let p = parts.next()?;
-            if p.is_empty() || p.len() > 4 {
-                return None;
-            }
-            let v = u32::from_str_radix(p, 16).ok()?;
-            let max = (1u32 << (4 * p.len())) - 1;
-            *slot = ((v * 255 + max / 2) / max) as u8;
-        }
-        return parts.next().is_none().then_some(out);
-    }
-    let hex = spec.strip_prefix('#')?;
-    if hex.len() != 6 {
-        return None;
-    }
-    let v = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
-    Some([v(0)?, v(2)?, v(4)?])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,11 +95,10 @@ mod tests {
         assert_eq!(probed.resolve(Color::Rgb(4, 5, 6), true), [4, 5, 6]);
     }
 
+    /// The outer terminal's colour replies parse with kine's X11 parser.
     #[test]
-    fn colours_blend_and_parse() {
-        assert_eq!(lerp([0, 0, 0], [200, 100, 50], 0.5), [100, 50, 25]);
-        assert_eq!(lerp([10, 10, 10], [0, 0, 0], 2.0), [0, 0, 0]);
-        assert_eq!(dist_sq([0, 0, 0], [3, 4, 0]), 25);
+    fn colour_replies_parse() {
+        use kine::color::parse_x11;
         assert_eq!(parse_x11("rgb:ffff/0000/8080"), Some([255, 0, 128]));
         assert_eq!(parse_x11("rgb:ff/00/80"), Some([255, 0, 128]));
         assert_eq!(parse_x11("rgb:f/0/8"), Some([255, 0, 136]));

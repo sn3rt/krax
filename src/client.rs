@@ -304,7 +304,7 @@ fn parse_probe(buf: &[u8], caps: &mut TermCaps) -> bool {
         };
         let mut parts = rest[..end].splitn(3, ';');
         let (kind, a, b) = (parts.next(), parts.next(), parts.next());
-        let rgb = |v: Option<&str>| v.and_then(crate::server::color::parse_x11);
+        let rgb = |v: Option<&str>| v.and_then(kine::color::parse_x11);
         match kind {
             Some("10") => caps.colors.fg = rgb(a).or(caps.colors.fg),
             Some("11") => caps.colors.bg = rgb(a).or(caps.colors.bg),

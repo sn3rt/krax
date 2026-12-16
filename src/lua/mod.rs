@@ -797,7 +797,11 @@ fn read_animations(t: &Table, anims: &mut Animations, warnings: &mut Vec<String>
                     other => other.type_name().to_string(),
                 };
                 match AnimStyle::from_name(&name) {
-                    Some(style) => anims.style = style,
+                    Some(style) if crate::config::terminal_style(style) => anims.style = style,
+                    Some(style) => warnings.push(format!(
+                        "krax.animations.style: '{}' needs pixels (0xin, forn); a terminal draws \"rain\" or \"dissolve\"",
+                        style.as_name()
+                    )),
                     None => warnings.push(format!(
                         "krax.animations.style: '{name}' is not a style; use \"rain\" or \"dissolve\""
                     )),
@@ -1022,6 +1026,18 @@ mod tests {
         );
         assert!(w.contains("krax.animations has no 'fade'"), "{w}");
         assert!(w.contains("'snow' is not a style"), "{w}");
+    }
+
+    #[test]
+    fn styles_are_the_familys_names_but_a_terminal_draws_two() {
+        let (host, cfg) = host_with("require('krax').animations = { style = 'Dissolve' }").unwrap();
+        assert!(host.warnings.is_empty(), "{:?}", host.warnings);
+        assert_eq!(cfg.animations.style, AnimStyle::Dissolve);
+
+        let (host, cfg) = host_with("require('krax').animations = { style = 'crt' }").unwrap();
+        assert_eq!(cfg.animations.style, AnimStyle::Rain, "keeps the default");
+        let w = host.warnings.join("\n");
+        assert!(w.contains("'crt' needs pixels"), "{w}");
     }
 
     #[test]

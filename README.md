@@ -147,6 +147,11 @@ behind it. Opening, the rain uncovers the float from the top down and tints
 it as it passes. Hiding or closing, it wipes the float away from the top
 down, over whatever is beneath. Every run falls a little differently.
 
+The motion itself comes from [kine](https://github.com/sn3rt/kine), the
+animation library the family shares: the timing, the rain's columns and the
+dissolve's pieces are the same ones 0xin draws over its windows and buff
+uses to clear a screen. krax only paints them into terminal cells.
+
 ```lua
 krax.animations = { show = 360, hide = 380 }             -- milliseconds; 0 makes that direction instant
 krax.animations = { colors = { "#00ff66", "#7aa2f7" } }  -- one per column (default: border.float)
@@ -163,6 +168,9 @@ krax.floats.picker = { command = "fzf", animate = false } -- just this one
   asks it with OSC 10/11/4 when attaching. Programs in panes get the same
   colours when they ask (buff, fex, editors).
 - Images in a float are uncovered and wiped with it, cell by cell.
+- `style` takes kine's style names. A terminal draws `rain` and `dissolve`;
+  the others (`crt`, `origami`, `ember`, …) need pixels, so krax warns and
+  keeps its current style.
 
 ## Images
 

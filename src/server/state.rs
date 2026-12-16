@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use super::dissolve::{Anim, Dir};
+use super::dissolve::{Dir, Timeline};
 use super::grid::{CursorState, Grid, Style};
 use super::images::{ClientImages, ImageIds};
 use super::layout::{Node, PaneId, Rect, Sep};
@@ -75,7 +75,7 @@ pub struct Float {
     pub waiter: Option<ConnId>,
     /// Dissolving in or out. A hidden float is still drawn while it
     /// dissolves out.
-    pub anim: Option<Anim>,
+    pub anim: Option<Timeline>,
 }
 
 impl Float {
@@ -92,7 +92,7 @@ pub struct Ghost {
     /// Where it was, in session coordinates.
     pub rect: Rect,
     pub cells: Grid,
-    pub anim: Anim,
+    pub anim: Timeline,
 }
 
 pub struct Session {
@@ -152,7 +152,8 @@ impl Session {
         } else {
             (Dir::Out, anims.hide)
         };
-        f.anim = (ms > 0 && f.spec.animate).then(|| Anim::begin(dir, ms, f.anim, Instant::now()));
+        f.anim =
+            (ms > 0 && f.spec.animate).then(|| Timeline::begin(dir, ms, f.anim, Instant::now()));
     }
 
     /// Hide every shown float except `keep`, so going from one float to
@@ -360,10 +361,11 @@ impl State {
         for s in &mut self.sessions {
             let area = s.area();
             let before = s.ghosts.len();
-            s.ghosts.retain(|g| !g.anim.done(now) && g.area == area);
+            s.ghosts
+                .retain(|g| !g.anim.is_finished(now) && g.area == area);
             ended |= s.ghosts.len() != before;
             for f in &mut s.floats {
-                if f.anim.is_some_and(|a| a.done(now)) {
+                if f.anim.is_some_and(|a| a.is_finished(now)) {
                     f.anim = None;
                     ended = true;
                 }

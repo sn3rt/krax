@@ -12,98 +12,20 @@
 //! fades out behind it with gaps so it reads as rain, and now and then a
 //! glyph changes.
 //!
-//! Terminal cells are the rain's cells, so the layout is 0xin's cell for
-//! cell; only the drawing differs (glyphs in cells instead of a texture).
+//! Where every column's head is, its trail, gaps and glyphs come from kine,
+//! the animation maths the family shares, so 0xin draws the same rain over
+//! its windows that krax draws here. Terminal cells are the rain's cells;
+//! krax only paints them: glyphs into cells, blended into what is beneath.
 
 use compact_str::CompactString;
+use kine::color::lerp_u8;
+use kine::effects::rain::RAIN_GLYPHS;
+pub use kine::effects::rain::Rain;
 
-use super::color::{self, Rgb};
+use super::color::Rgb;
 use super::dissolve::Fx;
 use super::grid::{Cell, Color, Grid, Style, attr};
 use super::images;
-
-/// What the rain falls in: half-width katakana, digits and a few marks.
-const GLYPHS: [char; 60] = [
-    'ｱ', 'ｲ', 'ｳ', 'ｴ', 'ｵ', 'ｶ', 'ｷ', 'ｸ', 'ｹ', 'ｺ', 'ｻ', 'ｼ', 'ｽ', 'ｾ', 'ｿ', 'ﾀ', 'ﾁ', 'ﾂ', 'ﾃ',
-    'ﾄ', 'ﾅ', 'ﾆ', 'ﾇ', 'ﾈ', 'ﾉ', 'ﾊ', 'ﾋ', 'ﾌ', 'ﾍ', 'ﾎ', 'ﾏ', 'ﾐ', 'ﾑ', 'ﾒ', 'ﾓ', 'ﾔ', 'ﾕ', 'ﾖ',
-    'ﾗ', 'ﾘ', 'ﾙ', 'ﾚ', 'ﾛ', 'ﾜ', 'ﾝ', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', ':', '.',
-    '+', '*', '=',
-];
-
-/// How often a flickering glyph changes, and how many glyphs flicker (one
-/// in this many).
-const FLICKER_MS: u32 = 95;
-const FLICKER_ONE_IN: u32 = 16;
-
-/// How strongly the trail tints the float it uncovers, at the head's end.
-const TINT: f32 = 0.45;
-
-/// The rain over one float, at one moment.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Rain {
-    /// Uncovering the float (opening), or wiping it away (closing).
-    pub showing: bool,
-    /// How far along, eased: 0 at the start, 1 at the end.
-    pub p: f32,
-    /// Which rain: every run falls a little differently.
-    pub seed: u32,
-    /// Since it started, for the glyphs that flicker.
-    pub elapsed_ms: u32,
-}
-
-/// One column of the rain: when its head starts falling (as a part of the
-/// whole run), how fast, how long its trail is, which colour it falls in.
-struct Column {
-    delay: f32,
-    speed: f32,
-    trail: i32,
-    color: usize,
-}
-
-impl Rain {
-    fn column(&self, i: i32, colors: usize) -> Column {
-        // A slow wave across the columns, plus jitter.
-        let phase = unit(self.seed, -1, 0) * std::f32::consts::TAU;
-        let wave = 0.08 * (0.5 + 0.5 * (i as f32 * 0.45 + phase).sin());
-        let jitter = unit(self.seed, i, 0) * 0.16;
-        Column {
-            delay: (jitter + wave + 0.06).clamp(0.0, 0.3),
-            speed: 1.0 + unit(self.seed, i, 1) * 0.38,
-            trail: 6 + (unit(self.seed, i, 2) * 8.0) as i32,
-            color: ((unit(self.seed, i, 3) * colors as f32) as usize).min(colors.max(1) - 1),
-        }
-    }
-
-    /// The row column `c`'s head is in: -1 before it starts, `rows + trail`
-    /// once it and its trail have fallen past the bottom.
-    fn head(&self, c: &Column, rows: i32) -> i32 {
-        let q = ((self.p - c.delay) / (1.0 - c.delay) * c.speed).clamp(0.0, 1.0);
-        (q * (rows + c.trail + 1) as f32).floor() as i32 - 1
-    }
-
-    /// The rows of column `i` that still show the float: those above the
-    /// head as it opens, below it as it closes.
-    pub fn shown(&self, i: i32, rows: i32) -> std::ops::Range<i32> {
-        let head = self.head(&self.column(i, 1), rows);
-        if self.showing {
-            0..head.clamp(0, rows)
-        } else {
-            (head + 1).clamp(0, rows)..rows
-        }
-    }
-
-    /// The glyph in column `i`, row `row`: fixed for the run, but one in
-    /// `FLICKER_ONE_IN` changes every `FLICKER_MS`.
-    fn glyph(&self, i: i32, row: i32) -> char {
-        let at = hash(self.seed ^ hash(((i as u32) << 16) ^ row as u32));
-        let tick = if at.is_multiple_of(FLICKER_ONE_IN) {
-            self.elapsed_ms / FLICKER_MS
-        } else {
-            0
-        };
-        GLYPHS[hash(at ^ tick.wrapping_mul(0x9e37_79b9)) as usize % GLYPHS.len()]
-    }
-}
 
 /// Draw `source` — the whole float, its top-left at (`x0`, `y0`) — into
 /// `frame` under `rain`. `frame` must already hold everything beneath the
@@ -120,7 +42,7 @@ pub fn apply(frame: &mut Grid, source: &Grid, x0: u16, y0: u16, rain: &Rain, fx:
     } else {
         fx.colors
     };
-    let shown: Vec<std::ops::Range<i32>> = (0..cols).map(|i| rain.shown(i, rows)).collect();
+    let shown: Vec<std::ops::Range<i32>> = (0..cols).map(|i| rain.visible_rows(i, rows)).collect();
     let is_shown = |i: i32, row: i32| (0..cols).contains(&i) && shown[i as usize].contains(&row);
 
     // What of the float shows.
@@ -140,46 +62,28 @@ pub fn apply(frame: &mut Grid, source: &Grid, x0: u16, y0: u16, rain: &Rain, fx:
         }
     }
 
-    // The rain over it.
+    // The rain over it: each column's head, then its trail.
     for i in 0..cols {
-        let c = rain.column(i, colors.len());
-        let head = rain.head(&c, rows);
-        let tone = colors[c.color];
-        for d in 0..=c.trail {
-            let row = head - d;
-            if row < 0 {
-                break;
+        for drop in rain.trail_cells(i, rows, colors.len(), RAIN_GLYPHS.len()) {
+            let (x, y) = (x0 + i as u16, y0 + drop.row as u16);
+            let tone = colors[drop.color_idx];
+            if drop.tint_alpha > 0.0 {
+                tint(frame, x, y, tone, drop.tint_alpha, fx);
             }
-            if row >= rows {
-                continue;
-            }
-            let (x, y) = (x0 + i as u16, y0 + row as u16);
-            // How much of the trail is left behind this cell: 1 at the
-            // head, towards 0 at its end.
-            let left = 1.0 - d as f32 / (c.trail + 1) as f32;
-            if rain.showing && d > 0 {
-                tint(frame, x, y, tone, TINT * left, fx);
-            }
-            // Gaps in the trail, so it reads as rain, not a bar.
-            if d > 0 && hash(rain.seed ^ hash((i * 7919 + row) as u32)).is_multiple_of(4) {
-                continue;
-            }
-            let (glow, alpha, bold) = match d {
-                // The head: much of the way to white.
-                0 => (color::lerp([255, 255, 255], tone, 0.55), 1.0, true),
-                1 | 2 => (tone, 1.0, false),
-                _ => (tone, (left * 1.15).clamp(0.15, 1.0), false),
-            };
+            // A gap in the trail, so it reads as rain, not a bar.
+            let Some(g) = drop.glyph else { continue };
             let Some((under, bg)) = background(frame, x, y, fx) else {
                 continue;
             };
+            // The head is much of the way to white; the trail is its colour.
+            let glow = lerp_u8([255, 255, 255], tone, g.head_mix);
             let mut text = CompactString::const_new("");
-            text.push(rain.glyph(i, row));
+            text.push(RAIN_GLYPHS[g.glyph_idx]);
             let style = Style {
-                fg: rgb(color::lerp(under, glow, alpha)),
+                fg: rgb(lerp_u8(under, glow, g.alpha)),
                 bg,
                 ul: Color::Default,
-                attrs: if bold { attr::BOLD } else { 0 },
+                attrs: if g.is_head { attr::BOLD } else { 0 },
             };
             frame.set(
                 x,
@@ -208,8 +112,8 @@ fn tint(frame: &mut Grid, x: u16, y: u16, tone: Rgb, amount: f32, fx: &Fx<'_>) {
     } else {
         (fx.host.resolve(st.fg, false), fx.host.resolve(st.bg, true))
     };
-    cell.style.fg = rgb(color::lerp(fg, tone, amount));
-    cell.style.bg = rgb(color::lerp(bg, tone, amount));
+    cell.style.fg = rgb(lerp_u8(fg, tone, amount));
+    cell.style.bg = rgb(lerp_u8(bg, tone, amount));
     cell.style.attrs &= !attr::INVERSE;
     frame.set(x, y, cell);
 }
@@ -228,22 +132,6 @@ fn background(frame: &Grid, x: u16, y: u16, fx: &Fx<'_>) -> Option<(Rgb, Color)>
 
 fn rgb(c: Rgb) -> Color {
     Color::Rgb(c[0], c[1], c[2])
-}
-
-/// A well-mixed 32-bit hash (lowbias32).
-fn hash(mut x: u32) -> u32 {
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x7feb_352d);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x846c_a68b);
-    x ^= x >> 16;
-    x
-}
-
-/// A number in 0..1 for column `i`'s `salt`.
-fn unit(seed: u32, i: i32, salt: u32) -> f32 {
-    let h = hash(seed ^ hash((i as u32).wrapping_mul(4).wrapping_add(salt)));
-    (h >> 8) as f32 / (1u32 << 24) as f32
 }
 
 #[cfg(test)]
@@ -322,12 +210,17 @@ mod tests {
     fn glyphs(g: &Grid) -> usize {
         g.cells
             .iter()
-            .filter(|c| c.text.chars().next().is_some_and(|ch| GLYPHS.contains(&ch)))
+            .filter(|c| {
+                c.text
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| RAIN_GLYPHS.contains(&ch))
+            })
             .count()
     }
 
     fn total_shown(r: &Rain) -> i32 {
-        (0..30).map(|i| r.shown(i, 12).len() as i32).sum()
+        (0..30).map(|i| r.visible_rows(i, 12).len() as i32).sum()
     }
 
     #[test]
@@ -355,9 +248,9 @@ mod tests {
     #[test]
     fn opening_shows_the_top_first_and_closing_keeps_the_bottom_last() {
         for i in 0..30 {
-            let open = rain(true, 0.5).shown(i, 12);
+            let open = rain(true, 0.5).visible_rows(i, 12);
             assert!(open.is_empty() || open.start == 0, "opening: {open:?}");
-            let close = rain(false, 0.5).shown(i, 12);
+            let close = rain(false, 0.5).visible_rows(i, 12);
             assert!(close.is_empty() || close.end == 12, "closing: {close:?}");
         }
     }
@@ -397,7 +290,7 @@ mod tests {
         let r = rain(true, 0.4);
         assert_eq!(drawn(&r), drawn(&r));
         let heights: std::collections::HashSet<usize> =
-            (0..30).map(|i| r.shown(i, 12).len()).collect();
+            (0..30).map(|i| r.visible_rows(i, 12).len()).collect();
         assert!(heights.len() > 3, "the columns are staggered: {heights:?}");
         let other = Rain { seed: 8, ..r };
         assert_ne!(drawn(&r), drawn(&other));
@@ -411,7 +304,12 @@ mod tests {
         let used: std::collections::HashSet<Color> = f
             .cells
             .iter()
-            .filter(|c| c.text.chars().next().is_some_and(|ch| GLYPHS.contains(&ch)))
+            .filter(|c| {
+                c.text
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| RAIN_GLYPHS.contains(&ch))
+            })
             .map(|c| c.style.fg)
             .filter(|fg| matches!(fg, Color::Rgb(255, 0, 0) | Color::Rgb(0, 0, 255)))
             .collect();

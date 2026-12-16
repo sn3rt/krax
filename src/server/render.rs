@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use super::dissolve::{self, Anim, Dir, Fx};
+use super::dissolve::{self, Dir, Fx, Timeline};
 use super::images::{self, ImageIds, ImageUse};
 use super::layout::PaneId;
 use std::time::{Duration, Instant};
@@ -525,7 +525,7 @@ impl State {
         self.draw_float(&mut cells, f, at, 0, focused, false, &mut HashSet::new());
         let anim = match f.anim {
             Some(a) if a.dir == Dir::Out => a,
-            prev => Anim::begin(Dir::Out, anims.hide, prev, Instant::now()),
+            prev => Timeline::begin(Dir::Out, anims.hide, prev, Instant::now()),
         };
         Some(Ghost {
             area,

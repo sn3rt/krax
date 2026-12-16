@@ -307,25 +307,15 @@ impl Default for PickerConfig {
     }
 }
 
-/// How a float comes and goes (`krax.animations.style`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AnimStyle {
-    /// Matrix rain falls down it, uncovering it as it opens and wiping it
-    /// away as it closes, as 0xin's windows do (`rain`).
-    Rain,
-    /// It breaks into pieces that lift off and fade, as buff clears a
-    /// screen, and opening plays that backwards (`dissolve`).
-    Dissolve,
-}
+/// How a float comes and goes (`krax.animations.style`): the family's
+/// style names, from kine. krax draws `Rain` (Matrix rain falls down the
+/// float, as over 0xin's windows) and `Dissolve` (it breaks into pieces that
+/// lift off and fade, as buff clears a screen); see [`terminal_style`].
+pub use kine::config::AnimStyle;
 
-impl AnimStyle {
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "rain" => Some(AnimStyle::Rain),
-            "dissolve" => Some(AnimStyle::Dissolve),
-            _ => None,
-        }
-    }
+/// The styles a terminal can draw; the others need pixels (0xin, forn).
+pub fn terminal_style(style: AnimStyle) -> bool {
+    matches!(style, AnimStyle::Rain | AnimStyle::Dissolve)
 }
 
 /// How floats come and go (`krax.animations`): how long each way takes in
@@ -363,11 +353,13 @@ impl Animations {
 
 impl Default for Animations {
     fn default() -> Self {
-        // 0xin's timings: long enough to see the rain fall.
+        // The family's timings (kine's, as 0xin uses): long enough to see
+        // the rain fall.
+        let shared = kine::config::AnimConfig::default();
         Animations {
-            show: 360,
-            hide: 380,
-            style: AnimStyle::Rain,
+            show: shared.open_ms,
+            hide: shared.close_ms,
+            style: shared.style,
             colors: Vec::new(),
         }
     }
