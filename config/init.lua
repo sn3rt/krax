@@ -41,7 +41,8 @@ krax.floats.lazygit = { command = "lazygit", cwd = "pane", width = 95, height = 
 
 -- Floats come and go in Matrix rain (milliseconds; 0 = instant, or `false`
 -- for none). `colors` gives each column one of them (default: the float
--- border's); `style = "dissolve"` uses buff's clear instead. A float with
+-- border's); `style` accepts any kine transition: "rain", "dissolve", "fade",
+-- "suction", "crt", "origami", "ember" or "vortex". A float with
 -- `animate = false` always appears and goes at once.
 krax.animations = { show = 360, hide = 380, style = "rain" }
 

@@ -168,9 +168,9 @@ krax.floats.picker = { command = "fzf", animate = false } -- just this one
   asks it with OSC 10/11/4 when attaching. Programs in panes get the same
   colours when they ask (buff, fex, editors).
 - Images in a float are uncovered and wiped with it, cell by cell.
-- `style` takes kine's style names. A terminal draws `rain` and `dissolve`;
-  the others (`crt`, `origami`, `ember`, …) need pixels, so krax warns and
-  keeps its current style.
+- `style` takes any of kine's 8 open/close transition styles: `rain`,
+  `dissolve`, `fade`, `suction`, `crt`, `origami`, `ember` or `vortex`.
+  Pulse-only styles (`shockwave`) warn and keep the current style.
 
 ## Images
 

@@ -308,14 +308,14 @@ impl Default for PickerConfig {
 }
 
 /// How a float comes and goes (`krax.animations.style`): the family's
-/// style names, from kine. krax draws `Rain` (Matrix rain falls down the
-/// float, as over 0xin's windows) and `Dissolve` (it breaks into pieces that
-/// lift off and fade, as buff clears a screen); see [`terminal_style`].
+/// transition style names, from kine (`rain`, `dissolve`, `fade`, `suction`,
+/// `crt`, `origami`, `ember`, `vortex`); see [`terminal_style`].
 pub use kine::config::AnimStyle;
 
-/// The styles a terminal can draw; the others need pixels (0xin, forn).
+/// The styles a float can open and close with: every open/close transition in
+/// kine (`AnimStyle::TRANSITIONS`), excluding pulse-only styles (`shockwave`).
 pub fn terminal_style(style: AnimStyle) -> bool {
-    matches!(style, AnimStyle::Rain | AnimStyle::Dissolve)
+    style.is_transition()
 }
 
 /// How floats come and go (`krax.animations`): how long each way takes in

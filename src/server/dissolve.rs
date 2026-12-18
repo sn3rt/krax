@@ -1,32 +1,30 @@
-//! How floats come and go (`krax.animations`), and the `dissolve` style.
+//! How floats come and go (`krax.animations`): `rain` (in `rain.rs`),
+//! `dissolve` (buff's upward Matrix clear), `fade` (zoom + translucent alpha
+//! fade), and every spatial `DeformEffect` transition from kine (`suction`,
+//! `crt`, `origami`, `ember`, `vortex`).
 //!
-//! Two styles share one clock (kine's `Timeline`): `rain` (the default, in
-//! `rain.rs`), where Matrix rain falls down the float uncovering or wiping
-//! it, and `dissolve`, where the float breaks into pieces that lift off,
-//! shimmer into Matrix glyphs, fade and leave short trails — and opening
-//! plays the same thing backwards, so the pieces fall into place.
+//! Every style shares one reversible clock (kine's `Timeline`): a frame is a
+//! pure function of progress `t` (0 = the whole float, 1 = gone), so opening
+//! plays the transition backwards via `t_out` (and `rain` uncovers from the
+//! top down), and turning round half-way carries on from the same frame.
 //!
-//! The dissolve is buff's upward Matrix clear: every cell lifts off at a
-//! moment set by its column (smoothed with its neighbours, so columns peel
-//! away in ribbons) and its row, accelerates upward, and fades toward the
-//! background of whatever it is passing over. A frame is a pure function of
-//! progress `t` (0 = the whole float, 1 = gone), so opening is simply
-//! `1 − t`, and turning round half-way carries on from the same frame.
-//!
-//! When each cell lifts, how far, its glyph and its wake come from kine, the
-//! animation maths the family shares, so buff clears a terminal with the
-//! same choreography. krax paints the result: pieces into cells, wide
-//! characters kept whole, blended into what is beneath.
+//! All motion and deformation maths come from kine, shared across 0xin, forn,
+//! buff and krax. krax only paints the result into terminal cells, keeping
+//! wide characters whole and blending cleanly over whatever is beneath.
 
 use std::time::Instant;
 
 use compact_str::CompactString;
+use kine::clock::ease_out_cubic;
 pub use kine::clock::{Dir, Timeline};
-use kine::color::{dist_sq_u8, lerp_u8};
+use kine::color::{dist_sq_u8, ember_ramp, lerp_u8, rgbf32_to_u8};
 use kine::effects::dissolve::{
     DISSOLVE_GLYPHS, DissolveCell, DissolveConfig, DissolveField, DissolveGlyph, FADE_GLYPHS,
     VISIBILITY_DIST_SQ,
 };
+use kine::effects::fade::{DEFAULT_MIN_ZOOM, FadeZoom};
+use kine::effects::{DeformEffect, DeformField};
+use kine::tui::{cell_uv, density_char};
 
 use super::color::Rgb;
 use super::grid::{Cell, Color, Grid, Style, attr};
@@ -62,9 +60,16 @@ pub fn draw(
     fx: &Fx<'_>,
 ) {
     match style {
+        AnimStyle::Rain => rain::apply(frame, source, x0, y0, &Rain::from_timeline(anim, now), fx),
         AnimStyle::Dissolve => apply(frame, source, x0, y0, anim.t_out(now), anim.seed, fx),
-        // The config only lets through the styles a terminal can draw.
-        _ => rain::apply(frame, source, x0, y0, &Rain::from_timeline(anim, now), fx),
+        AnimStyle::Fade => apply_fade(frame, source, x0, y0, anim.t_out(now), fx),
+        other => {
+            if let Some(effect) = DeformEffect::from_style(other, anim.seed32()) {
+                apply_deform(frame, source, x0, y0, anim.t_out(now), &effect, other, fx);
+            } else {
+                rain::apply(frame, source, x0, y0, &Rain::from_timeline(anim, now), fx);
+            }
+        }
     }
 }
 
@@ -242,13 +247,321 @@ pub fn apply(frame: &mut Grid, source: &Grid, x0: u16, y0: u16, t: f32, seed: u6
         }
     }
 
-    for (i, slot) in overlay.slots.into_iter().enumerate() {
-        if let Some(slot) = slot {
-            let x = fx.clip.x + (i % fx.clip.w as usize) as u16;
-            let y = fx.clip.y + (i / fx.clip.w as usize) as u16;
-            frame.set(x, y, slot.cell);
+    overlay.commit(frame);
+}
+
+/// Draw `source` fading and gently scaling about its centre (`AnimStyle::Fade`)
+/// at progress `t` (`0` = intact, `1` = gone).
+pub fn apply_fade(frame: &mut Grid, source: &Grid, x0: u16, y0: u16, t: f32, fx: &Fx<'_>) {
+    if !t.is_finite() {
+        return;
+    }
+    let t = t.clamp(0.0, 1.0);
+    if t >= 1.0 || source.cols == 0 || source.rows == 0 || fx.clip.w == 0 || fx.clip.h == 0 {
+        return;
+    }
+    let mut overlay = Overlay::new(fx.clip);
+    if t <= 0.0001 {
+        place_intact(&mut overlay, source, x0, y0);
+        overlay.commit(frame);
+        return;
+    }
+
+    let fz = FadeZoom::close(ease_out_cubic(f64::from(t)), DEFAULT_MIN_ZOOM);
+    if fz.alpha <= 0.02 {
+        return;
+    }
+    let alpha = fz.alpha.clamp(0.0, 1.0);
+    let zoom = fz.zoom as f32;
+    let default_bg = fx.host.resolve(Color::Default, true);
+
+    for row in 0..source.rows {
+        for col in 0..source.cols {
+            let Some(cell) = source.get(col, row) else {
+                continue;
+            };
+            if cell.width == 0 || images::parse_placeholder(&cell.text).is_some() {
+                continue;
+            }
+            let (u, v) = cell_uv(col, row, source.cols, source.rows);
+            let zu = 0.5 + (u - 0.5) * zoom;
+            let zv = 0.5 + (v - 0.5) * zoom;
+            let Some((ox, oy)) = uv_to_frame(x0, y0, source.cols, source.rows, zu, zv) else {
+                continue;
+            };
+            let Some(under) = under_bg(frame, ox, oy, fx.host) else {
+                continue;
+            };
+
+            if is_blank(cell) {
+                if let Some(dimmed) = dim_beneath(frame, ox, oy, default_bg, alpha, fx.host) {
+                    overlay.place(ox, oy, dimmed, 1);
+                }
+                continue;
+            }
+
+            let (fg0, bg0) = cell_rgb(cell, fx.host);
+            let fg = lerp_u8(under.0, fg0, alpha);
+            let badge = bg0
+                .map(|b| lerp_u8(under.0, b, alpha))
+                .filter(|b| dist_sq_u8(*b, under.0) > VISIBILITY_DIST_SQ);
+            if dist_sq_u8(fg, under.0) <= VISIBILITY_DIST_SQ && badge.is_none() {
+                continue;
+            }
+            let (text, width) = fit_cell_text(cell, ox, fx.clip);
+            let mut attrs = cell.style.attrs & attr::ITALIC;
+            if cell.style.attrs & attr::BOLD != 0 && alpha > 0.5 {
+                attrs |= attr::BOLD;
+            }
+            let style = Style {
+                fg: rgb(fg),
+                bg: badge.map(rgb).unwrap_or(under.1),
+                ul: Color::Default,
+                attrs,
+            };
+            overlay.place(ox, oy, Cell { text, width, style }, 2);
         }
     }
+
+    overlay.commit(frame);
+}
+
+/// Draw `source` under a kine [`DeformEffect`] (`suction`, `crt`, `origami`,
+/// `ember`, `vortex`) at progress `t` (`0` = intact, `1` = gone).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_deform(
+    frame: &mut Grid,
+    source: &Grid,
+    x0: u16,
+    y0: u16,
+    t: f32,
+    field: &DeformEffect,
+    style: AnimStyle,
+    fx: &Fx<'_>,
+) {
+    if !t.is_finite() {
+        return;
+    }
+    let t = t.clamp(0.0, 1.0);
+    if t >= 1.0 || source.cols == 0 || source.rows == 0 || fx.clip.w == 0 || fx.clip.h == 0 {
+        return;
+    }
+    let mut overlay = Overlay::new(fx.clip);
+    if t <= 0.0001 {
+        place_intact(&mut overlay, source, x0, y0);
+        overlay.commit(frame);
+        return;
+    }
+
+    let tint = fx.colors.first().copied().unwrap_or([0, 255, 102]);
+    let glow_base = lerp_u8(tint, [255, 255, 255], 0.5);
+    let default_bg = fx.host.resolve(Color::Default, true);
+    let use_ember = style == AnimStyle::Ember;
+    let is_crt = style == AnimStyle::Crt;
+
+    for row in 0..source.rows {
+        for col in 0..source.cols {
+            let Some(cell) = source.get(col, row) else {
+                continue;
+            };
+            if cell.width == 0 || images::parse_placeholder(&cell.text).is_some() {
+                continue;
+            }
+            let (u, v) = cell_uv(col, row, source.cols, source.rows);
+            let s = field.sample(u, v, t);
+            if s.alpha <= 0.02 {
+                continue;
+            }
+            let Some((ox, oy)) = uv_to_frame(x0, y0, source.cols, source.rows, s.u, s.v) else {
+                continue;
+            };
+            let Some(under) = under_bg(frame, ox, oy, fx.host) else {
+                continue;
+            };
+
+            let alpha = s.alpha.clamp(0.0, 1.0);
+            let shade = s.shade.clamp(0.0, 1.0);
+            let heat = s.heat.clamp(0.0, 1.0);
+            let glow_rgb = |h: f32| {
+                if use_ember {
+                    rgbf32_to_u8(ember_ramp(h))
+                } else {
+                    glow_base
+                }
+            };
+
+            if is_blank(cell) {
+                if use_ember {
+                    if heat > 0.15 {
+                        let fg = lerp_u8(
+                            under.0,
+                            glow_rgb(heat),
+                            (heat * alpha.max(0.35)).clamp(0.0, 1.0),
+                        );
+                        if dist_sq_u8(fg, under.0) > VISIBILITY_DIST_SQ {
+                            let st = Style {
+                                fg: rgb(fg),
+                                bg: under.1,
+                                ul: Color::Default,
+                                attrs: 0,
+                            };
+                            overlay.place(ox, oy, char_cell(density_char(heat), st), 1);
+                        }
+                    } else if alpha >= 0.99 {
+                        overlay.place(ox, oy, Cell::blank(Style::default()), 1);
+                    }
+                } else if is_crt && heat > 0.25 {
+                    let fg = lerp_u8(under.0, glow_rgb(heat), (heat * alpha).clamp(0.0, 1.0));
+                    if dist_sq_u8(fg, under.0) > VISIBILITY_DIST_SQ {
+                        let st = Style {
+                            fg: rgb(fg),
+                            bg: under.1,
+                            ul: Color::Default,
+                            attrs: attr::BOLD,
+                        };
+                        overlay.place(ox, oy, char_cell('─', st), 1);
+                    }
+                } else if alpha > 0.2 {
+                    let shaded = lerp_u8([0, 0, 0], default_bg, shade);
+                    let bg_rgb = lerp_u8(under.0, shaded, alpha);
+                    if dist_sq_u8(bg_rgb, under.0) > VISIBILITY_DIST_SQ {
+                        overlay.place(
+                            ox,
+                            oy,
+                            Cell::blank(Style::default().with_bg(rgb(bg_rgb))),
+                            1,
+                        );
+                    } else if alpha > 0.5 {
+                        overlay.place(ox, oy, Cell::blank(Style::default()), 1);
+                    }
+                }
+                continue;
+            }
+
+            let (fg0, bg0) = cell_rgb(cell, fx.host);
+            let mut fg = lerp_u8([0, 0, 0], fg0, shade);
+            if heat > 0.01 {
+                fg = lerp_u8(fg, glow_rgb(heat), heat);
+            }
+            fg = lerp_u8(under.0, fg, alpha);
+
+            let badge = bg0
+                .map(|b| lerp_u8(under.0, lerp_u8([0, 0, 0], b, shade), alpha))
+                .filter(|b| dist_sq_u8(*b, under.0) > VISIBILITY_DIST_SQ);
+
+            if dist_sq_u8(fg, under.0) <= VISIBILITY_DIST_SQ && badge.is_none() {
+                continue;
+            }
+
+            let (text, width) = if alpha < 0.35 && !cell.text.trim().is_empty() {
+                let idx = (((1.0 - alpha / 0.35) * FADE_GLYPHS.len() as f32).floor() as usize)
+                    .min(FADE_GLYPHS.len() - 1);
+                one(FADE_GLYPHS[idx])
+            } else {
+                fit_cell_text(cell, ox, fx.clip)
+            };
+            let mut attrs = cell.style.attrs & attr::ITALIC;
+            if cell.style.attrs & attr::BOLD != 0 && alpha > 0.5 {
+                attrs |= attr::BOLD;
+            }
+            let style = Style {
+                fg: rgb(fg),
+                bg: badge.map(rgb).unwrap_or(under.1),
+                ul: Color::Default,
+                attrs,
+            };
+            overlay.place(ox, oy, Cell { text, width, style }, 2);
+        }
+    }
+
+    overlay.commit(frame);
+}
+
+impl Overlay {
+    fn commit(self, frame: &mut Grid) {
+        for (i, slot) in self.slots.into_iter().enumerate() {
+            if let Some(slot) = slot {
+                let x = self.clip.x + (i % self.clip.w as usize) as u16;
+                let y = self.clip.y + (i / self.clip.w as usize) as u16;
+                frame.set(x, y, slot.cell);
+            }
+        }
+    }
+}
+
+fn place_intact(overlay: &mut Overlay, source: &Grid, x0: u16, y0: u16) {
+    for row in 0..source.rows {
+        for col in 0..source.cols {
+            let Some(cell) = source.get(col, row) else {
+                continue;
+            };
+            if cell.width == 0 {
+                continue;
+            }
+            overlay.place((x0 + col) as i32, (y0 + row) as i32, cell.clone(), 2);
+        }
+    }
+}
+
+/// Map float-local normalized `(u, v)` to frame coordinates `(x, y)`.
+fn uv_to_frame(x0: u16, y0: u16, cols: u16, rows: u16, u: f32, v: f32) -> Option<(i32, i32)> {
+    if !u.is_finite() || !v.is_finite() || cols == 0 || rows == 0 {
+        return None;
+    }
+    let col = (u * f32::from(cols) - 0.5).round() as i32;
+    let row = (v * f32::from(rows) - 0.5).round() as i32;
+    Some((i32::from(x0) + col, i32::from(y0) + row))
+}
+
+/// Keep a cell's glyph, degrading a wide character that lands on the clip's
+/// right edge into a single-width dot so wide characters stay whole.
+fn fit_cell_text(cell: &Cell, x: i32, clip: Rect) -> (CompactString, u8) {
+    let right_edge = i32::from(clip.x) + i32::from(clip.w) - 1;
+    if cell.width == 2 && x >= right_edge {
+        one('·')
+    } else {
+        (cell.text.clone(), cell.width.max(1))
+    }
+}
+
+/// Blend whatever sits beneath a blank interior cell of a fading float toward
+/// `float_bg` by `alpha`, so the float turns smoothly translucent.
+fn dim_beneath(
+    frame: &Grid,
+    x: i32,
+    y: i32,
+    float_bg: Rgb,
+    alpha: f32,
+    host: &HostColors,
+) -> Option<Cell> {
+    if x < 0 || y < 0 {
+        return None;
+    }
+    let under = frame.get(x as u16, y as u16)?;
+    if under.width == 0 || images::parse_placeholder(&under.text).is_some() {
+        return None;
+    }
+    if alpha >= 0.98 {
+        return Some(Cell::blank(Style::default()));
+    }
+    let (ufg, ubg) = cell_rgb(under, host);
+    let fg = lerp_u8(ufg, float_bg, alpha);
+    let bg = ubg
+        .map(|b| lerp_u8(b, float_bg, alpha))
+        .filter(|b| dist_sq_u8(*b, float_bg) > VISIBILITY_DIST_SQ)
+        .map(rgb)
+        .unwrap_or(Color::Default);
+    let style = Style {
+        fg: rgb(fg),
+        bg,
+        ul: Color::Default,
+        attrs: under.style.attrs & (attr::BOLD | attr::ITALIC),
+    };
+    Some(Cell {
+        text: under.text.clone(),
+        width: under.width,
+        style,
+    })
 }
 
 /// A cell that shows nothing of its own: a space on the default background,
@@ -465,5 +778,131 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn all_kine_transition_styles_render_endpoints_midway_clip_and_wide_chars() {
+        use std::time::Duration;
+
+        let src = source();
+        let below = beneath();
+        let host = HostColors::default();
+        let params = fx(&host);
+        let t0 = Instant::now();
+
+        let expected_intact = {
+            let mut g = below.clone();
+            for row in 0..src.rows {
+                for col in 0..src.cols {
+                    let c = src.get(col, row).unwrap();
+                    if c.width != 0 {
+                        g.set(4 + col, 3 + row, c.clone());
+                    }
+                }
+            }
+            g
+        };
+
+        for style in AnimStyle::TRANSITIONS {
+            // Closing: intact at start, active mid-way, clean beneath at end.
+            let out = Timeline {
+                dir: Dir::Out,
+                start: t0,
+                ms: 400,
+                seed: 42,
+            };
+            let mut f0 = below.clone();
+            draw(&mut f0, &src, 4, 3, &out, t0, style, &params);
+            assert_eq!(f0, expected_intact, "{style:?} close start");
+
+            let mut f_end = below.clone();
+            draw(
+                &mut f_end,
+                &src,
+                4,
+                3,
+                &out,
+                t0 + Duration::from_millis(400),
+                style,
+                &params,
+            );
+            assert_eq!(f_end, below, "{style:?} close end");
+
+            // Opening: clean beneath at start, intact at end.
+            let open = Timeline {
+                dir: Dir::In,
+                start: t0,
+                ms: 400,
+                seed: 42,
+            };
+            let mut o0 = below.clone();
+            draw(&mut o0, &src, 4, 3, &open, t0, style, &params);
+            assert_eq!(o0, below, "{style:?} open start");
+
+            let mut o_end = below.clone();
+            draw(
+                &mut o_end,
+                &src,
+                4,
+                3,
+                &open,
+                t0 + Duration::from_millis(400),
+                style,
+                &params,
+            );
+            assert_eq!(o_end, expected_intact, "{style:?} open end");
+
+            // Sweep intermediate frames: stays inside clip, wide chars stay paired,
+            // and at least one mid-frame differs from both endpoints.
+            let mut saw_mid = false;
+            for step in 1..20 {
+                let now = t0 + Duration::from_millis(step * 20);
+                let mut f = below.clone();
+                draw(&mut f, &src, 4, 3, &out, now, style, &params);
+                if f != below && f != expected_intact {
+                    saw_mid = true;
+                }
+                for x in 0..20 {
+                    for y in [0u16, 9] {
+                        assert_eq!(
+                            f.get(x, y),
+                            below.get(x, y),
+                            "{style:?} step={step} leaked outside clip at ({x},{y})"
+                        );
+                    }
+                }
+                for y in 0..10 {
+                    for x in 0..20u16 {
+                        let c = f.get(x, y).unwrap();
+                        if c.width == 2 {
+                            assert!(x + 1 < 20, "{style:?} wide char on right edge");
+                            assert_eq!(
+                                f.get(x + 1, y).unwrap().width,
+                                0,
+                                "{style:?} broken wide char at ({x},{y})"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(saw_mid, "{style:?} produced no intermediate frames");
+        }
+
+        // NaN progress is a clean no-op for fade and deform renderers.
+        let mut f_nan = below.clone();
+        apply_fade(&mut f_nan, &src, 4, 3, f32::NAN, &params);
+        assert_eq!(f_nan, below);
+        let ember = DeformEffect::from_style(AnimStyle::Ember, 7).unwrap();
+        apply_deform(
+            &mut f_nan,
+            &src,
+            4,
+            3,
+            f32::NAN,
+            &ember,
+            AnimStyle::Ember,
+            &params,
+        );
+        assert_eq!(f_nan, below);
     }
 }

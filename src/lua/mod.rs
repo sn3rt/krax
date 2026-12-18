@@ -799,11 +799,11 @@ fn read_animations(t: &Table, anims: &mut Animations, warnings: &mut Vec<String>
                 match AnimStyle::from_name(&name) {
                     Some(style) if crate::config::terminal_style(style) => anims.style = style,
                     Some(style) => warnings.push(format!(
-                        "krax.animations.style: '{}' needs pixels (0xin, forn); a terminal draws \"rain\" or \"dissolve\"",
+                        "krax.animations.style: '{}' is a pulse effect, not an open/close transition; use rain, dissolve, fade, suction, crt, origami, ember or vortex",
                         style.as_name()
                     )),
                     None => warnings.push(format!(
-                        "krax.animations.style: '{name}' is not a style; use \"rain\" or \"dissolve\""
+                        "krax.animations.style: '{name}' is not a style; use rain, dissolve, fade, suction, crt, origami, ember or vortex"
                     )),
                 }
                 continue;
@@ -1029,15 +1029,26 @@ mod tests {
     }
 
     #[test]
-    fn styles_are_the_familys_names_but_a_terminal_draws_two() {
+    fn all_kine_transition_styles_are_accepted_and_pulse_styles_warn() {
+        for style in AnimStyle::TRANSITIONS {
+            let name = style.as_name();
+            let (host, cfg) = host_with(&format!(
+                "require('krax').animations = {{ style = '{name}' }}"
+            ))
+            .unwrap();
+            assert!(host.warnings.is_empty(), "{name}: {:?}", host.warnings);
+            assert_eq!(cfg.animations.style, style);
+        }
+
         let (host, cfg) = host_with("require('krax').animations = { style = 'Dissolve' }").unwrap();
         assert!(host.warnings.is_empty(), "{:?}", host.warnings);
         assert_eq!(cfg.animations.style, AnimStyle::Dissolve);
 
-        let (host, cfg) = host_with("require('krax').animations = { style = 'crt' }").unwrap();
+        let (host, cfg) =
+            host_with("require('krax').animations = { style = 'shockwave' }").unwrap();
         assert_eq!(cfg.animations.style, AnimStyle::Rain, "keeps the default");
         let w = host.warnings.join("\n");
-        assert!(w.contains("'crt' needs pixels"), "{w}");
+        assert!(w.contains("'shockwave' is a pulse effect"), "{w}");
     }
 
     #[test]
