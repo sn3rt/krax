@@ -10,7 +10,7 @@ use std::time::Instant;
 use serde_json::{Value, json};
 
 use super::dissolve::{Dir, Timeline};
-use super::grid::{CursorState, Grid, Style};
+use super::grid::{CursorState, Grid};
 use super::images::{ClientImages, ImageIds};
 use super::layout::{Node, PaneId, Rect, Sep};
 use super::pty::{CellPx, DEFAULT_CELL, Pty, SpawnSpec};
@@ -225,10 +225,21 @@ pub enum Mode {
     Prompt(PromptState),
 }
 
-#[derive(Clone, Debug)]
-pub struct Segment {
-    pub text: String,
-    pub style: Style,
+pub use crate::config::Segment;
+
+/// Cached output of a client's Lua status callbacks (`left`/`center`/`right`
+/// functions, `tab_format`, `session_format`).
+#[derive(Clone, Debug, Default)]
+pub struct StatusSnapshot {
+    /// One entry per `StatusItem::Lua(idx)` registered in `krax._status_fns`.
+    pub items: Vec<Vec<Segment>>,
+    /// Per-tab formatted segments when `krax.status.tab_format` is set.
+    pub tabs: Option<Vec<Vec<Segment>>>,
+    /// Formatted session badge when `krax.status.session_format` is set.
+    pub session: Option<Vec<Segment>>,
+    /// Session/tab fingerprint when this snapshot was computed, so tab/zoom
+    /// changes re-evaluate immediately without waiting for `STATUS_EVAL`.
+    pub sig: u64,
 }
 
 pub struct Client {
@@ -245,8 +256,7 @@ pub struct Client {
     pub title: String,
     /// Bytes to pass straight through before the next frame (OSC 52, bell…).
     pub passthrough: Vec<u8>,
-    pub status_left: Option<Vec<Segment>>,
-    pub status_right: Option<Vec<Segment>>,
+    pub status: StatusSnapshot,
     /// Pane that received the last mouse press (drags go there too).
     pub mouse_pane: Option<PaneId>,
     pub mouse_buttons: u8,
@@ -473,16 +483,69 @@ impl State {
     }
 
     pub fn status_rows(&self) -> u16 {
-        u16::from(self.config.status.enabled)
+        if !self.config.status.enabled {
+            0
+        } else if self.config.status.border.is_some() {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Row where the status bar itself is drawn, if enabled.
+    pub fn status_row(&self, rows: u16) -> Option<u16> {
+        if !self.config.status.enabled || rows == 0 {
+            return None;
+        }
+        Some(if self.config.status.position == StatusPosition::Top {
+            0
+        } else {
+            rows - 1
+        })
+    }
+
+    /// Row where the optional status divider border is drawn.
+    pub fn status_border_row(&self, rows: u16) -> Option<u16> {
+        if !self.config.status.enabled || self.config.status.border.is_none() || rows < 3 {
+            return None;
+        }
+        Some(if self.config.status.position == StatusPosition::Top {
+            1
+        } else {
+            rows - 2
+        })
     }
 
     /// Row where the pane area starts inside a client frame.
     pub fn area_y(&self) -> u16 {
         if self.config.status.enabled && self.config.status.position == StatusPosition::Top {
-            1
+            self.status_rows()
         } else {
             0
         }
+    }
+
+    /// Lightweight fingerprint of a client's session/tabs state, so Lua
+    /// `tab_format` / `session_format` re-evaluate immediately on switch/zoom.
+    pub fn status_sig(&self, cid: ClientId) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        let Some(c) = self.clients.get(&cid) else {
+            return 0;
+        };
+        c.session.hash(&mut h);
+        if let Some(s) = self.session(c.session) {
+            s.name.hash(&mut h);
+            s.active.hash(&mut h);
+            s.tabs.len().hash(&mut h);
+            for t in &s.tabs {
+                t.name.hash(&mut h);
+                t.zoomed.hash(&mut h);
+                t.root.panes().len().hash(&mut h);
+            }
+        }
+        h.finish()
     }
 
     // ------------------------------------------------------------- panes

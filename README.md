@@ -117,6 +117,50 @@ Floats default to the pane colours, so a theme that sets only `active` and
 `inactive` looks as before. Setting `float` makes floats and the session
 picker stand apart from the panes.
 
+## Status bar
+
+By default the status bar puts the session and clickable tabs on the left and
+mode badges plus the clock on the right, on one row at the bottom. You can
+reshape it to match your desktop bar (Waybar pills, Powerline, centered tabs,
+bordered or rule-line minimal bar) using `krax.status`:
+
+```lua
+-- Pick a starting look ("default", "pills", "powerline", "minimal") and tweak
+-- anything you like on top of it:
+krax.status.preset = "pills"
+krax.status.position = "top"                             -- "top" or "bottom"
+krax.status.padding = 1                                  -- outer left/right margin (0..16)
+krax.status.fill = " "                                   -- background fill char (e.g. "─" for a rule line)
+krax.status.border = { char = "─", fg = "#414868" }      -- optional 1-row divider between panes and bar
+
+-- Three composable zones: mix built-in widget names, static styled tables and
+-- functions `function(ctx) ... end` (or `false` to leave a zone empty).
+-- Built-in widgets: "session", "tabs", "mode", "message", "clock", "cwd",
+-- "pane", "float", "zoom".
+krax.status.left   = { "session", "cwd" }
+krax.status.center = { "tabs" }
+krax.status.right  = { "message", "mode", "pane", "clock" }
+
+-- Custom tab / session formatters keep mouse-click tab switching working:
+krax.status.tab_separator = " "
+krax.status.tab_format = function(tab, ctx)
+  local bg = tab.active and "#7aa2f7" or "#292e42"
+  local fg = tab.active and "#1a1b26" or "#a9b1d6"
+  return {
+    { text = "", fg = bg },
+    { text = string.format(" %d:%s%s ", tab.index, tab.name, tab.zoomed and " [Z]" or ""), fg = fg, bg = bg, bold = tab.active },
+    { text = "", fg = bg },
+  }
+end
+```
+
+- Any segment returned from `left`, `center` or `right` can also pass
+  `tab = 1` (1-based index) to make custom tab bars clickable.
+- `krax.status.separator` sets the separator between widgets in a zone, and
+  `krax.status.fill_style` styles the fill character separately from text.
+- Existing configs that only assign `krax.status.left = fn` or
+  `krax.status.right = fn` continue to work unchanged.
+
 ## Selecting text
 
 Selecting works the way it does in forn, but inside each pane:

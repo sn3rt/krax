@@ -24,13 +24,14 @@ use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, UserData, UserDataMeth
 use serde_json::Value as Json;
 
 use crate::config::{
-    Action, AnimStyle, Animations, Binding, Config, FloatCwd, FloatSpec, PickerConfig,
-    SelectionConfig, StatusPosition,
+    Action, AnimStyle, Animations, Binding, Config, FloatCwd, FloatSpec, PickerConfig, Segment,
+    SelectionConfig, StatusBorder, StatusConfig, StatusItem, StatusPosition, StatusPreset,
+    StatusWidget,
 };
 use crate::keys::Chord;
 use crate::server::api::REMOTE_VERBS;
 use crate::server::grid::{Color, Style, attr};
-use crate::server::state::{ClientId, Segment, State};
+use crate::server::state::{ClientId, State, StatusSnapshot};
 use runtimepath::{RuntimePath, default_builtin_runtime, default_config_dir};
 
 const PRELUDE: &str = include_str!("prelude.lua");
@@ -227,29 +228,127 @@ impl LuaHost {
         }
     }
 
-    /// Call `krax.status.left` / `right` for a client.
-    pub fn render_status(&self, client: ClientId) -> (Option<Vec<Segment>>, Option<Vec<Segment>>) {
-        let base = self
-            .state
-            .try_borrow()
-            .map(|s| s.config.status.style)
-            .unwrap_or_default();
+    /// Evaluate all Lua status callbacks (`left`/`center`/`right` functions,
+    /// `tab_format`, `session_format`) for a client.
+    pub fn render_status(&self, client: ClientId) -> StatusSnapshot {
+        let (base, fn_count, has_tab_fmt, has_session_fmt, sig, session_info, tabs_info) = {
+            let Ok(st) = self.state.try_borrow() else {
+                return StatusSnapshot::default();
+            };
+            let sc = &st.config.status;
+            let sig = st.status_sig(client);
+            let s = st.clients.get(&client).and_then(|c| st.session(c.session));
+            let session_info = s.map(|s| (s.name.clone(), s.tabs.len(), s.active));
+            let tabs_info = s.map(|s| {
+                s.tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        (
+                            i,
+                            t.name.clone(),
+                            i == s.active,
+                            t.zoomed,
+                            t.root.panes().len(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            (
+                sc.style,
+                sc.lua_fn_count,
+                sc.has_tab_format,
+                sc.has_session_format,
+                sig,
+                session_info,
+                tabs_info,
+            )
+        };
+
         self.with_client(Some(client), || {
-            let Ok(status) = self.krax().and_then(|k| k.get::<Table>("status")) else {
-                return (None, None);
+            let mut snap = StatusSnapshot {
+                items: Vec::with_capacity(fn_count),
+                tabs: None,
+                session: None,
+                sig,
             };
-            let call = |name: &str| -> Option<Vec<Segment>> {
-                let f: Function = status.get(name).ok()?;
-                let live = self.live().ok()?;
-                match f.call::<Value>(live) {
-                    Ok(v) => Some(segments(v, base)),
-                    Err(e) => Some(vec![Segment {
-                        text: format!(" status.{name}: {} ", first_line(&e.to_string())),
-                        style: base,
-                    }]),
+            let Ok(krax) = self.krax() else {
+                return snap;
+            };
+            let Ok(live) = self.live() else {
+                return snap;
+            };
+
+            if fn_count > 0
+                && let Ok(fns) = krax.get::<Table>("_status_fns")
+            {
+                for idx in 1..=fn_count {
+                    let segs = match fns.get::<Function>(idx) {
+                        Ok(f) => match f.call::<Value>(live.clone()) {
+                            Ok(v) => segments(v, base),
+                            Err(e) => vec![Segment::new(
+                                format!(" status: {} ", first_line(&e.to_string())),
+                                base,
+                            )],
+                        },
+                        Err(_) => Vec::new(),
+                    };
+                    snap.items.push(segs);
                 }
-            };
-            (call("left"), call("right"))
+            }
+
+            if has_tab_fmt
+                && let Ok(status) = krax.get::<Table>("status")
+                && let Ok(f) = status.get::<Function>("tab_format")
+                && let Some(tabs) = tabs_info
+            {
+                let mut out = Vec::with_capacity(tabs.len());
+                for (i, name, active, zoomed, panes) in tabs {
+                    let Ok(tbl) = self.lua.create_table() else {
+                        out.push(Vec::new());
+                        continue;
+                    };
+                    let _ = tbl.set("index", i + 1);
+                    let _ = tbl.set("name", name);
+                    let _ = tbl.set("active", active);
+                    let _ = tbl.set("zoomed", zoomed);
+                    let _ = tbl.set("panes", panes);
+                    let mut segs = match f.call::<Value>((tbl, live.clone())) {
+                        Ok(v) => segments(v, base),
+                        Err(e) => vec![Segment::new(
+                            format!(" tab_format: {} ", first_line(&e.to_string())),
+                            base,
+                        )],
+                    };
+                    for seg in &mut segs {
+                        if seg.tab.is_none() {
+                            seg.tab = Some(i);
+                        }
+                    }
+                    out.push(segs);
+                }
+                snap.tabs = Some(out);
+            }
+
+            if has_session_fmt
+                && let Ok(status) = krax.get::<Table>("status")
+                && let Ok(f) = status.get::<Function>("session_format")
+                && let Some((name, tab_count, active)) = session_info
+                && let Ok(tbl) = self.lua.create_table()
+            {
+                let _ = tbl.set("name", name);
+                let _ = tbl.set("tabs", tab_count);
+                let _ = tbl.set("active", active + 1);
+                snap.session = Some(match f.call::<Value>((tbl, live)) {
+                    Ok(v) => segments(v, base),
+                    Err(e) => vec![Segment::new(
+                        format!(" session_format: {} ", first_line(&e.to_string())),
+                        base,
+                    )],
+                });
+            }
+
+            snap
         })
     }
 
@@ -289,32 +388,38 @@ fn lua_to_json(lua: &Lua, v: Value) -> Result<Json, String> {
     }
 }
 
-/// A status render function returns a string or a list of
-/// `{ text = "...", fg = "...", bg = "...", bold = true }` segments.
+/// A status render function returns a string, a single `{ text = ... }`
+/// segment table, or a list of strings / `{ text = "...", fg = "...",
+/// bg = "...", bold = true, tab = 1 }` segments.
 fn segments(v: Value, base: Style) -> Vec<Segment> {
     match v {
-        Value::String(s) => vec![Segment {
-            text: s.to_string_lossy(),
-            style: base,
-        }],
-        Value::Table(t) => t
-            .sequence_values::<Value>()
-            .flatten()
-            .flat_map(|item| match item {
-                Value::String(s) => vec![Segment {
-                    text: s.to_string_lossy(),
-                    style: base,
-                }],
-                Value::Table(seg) => {
-                    let text: String = seg.get("text").unwrap_or_default();
-                    let style = style_from_table(&seg, base);
-                    vec![Segment { text, style }]
-                }
-                _ => Vec::new(),
-            })
-            .collect(),
+        Value::String(s) => vec![Segment::new(s.to_string_lossy(), base)],
+        Value::Table(t) => {
+            if let Ok(Some(_)) = t.get::<Option<String>>("text") {
+                return vec![segment_from_table(&t, base)];
+            }
+            t.sequence_values::<Value>()
+                .flatten()
+                .flat_map(|item| match item {
+                    Value::String(s) => vec![Segment::new(s.to_string_lossy(), base)],
+                    Value::Table(seg) => vec![segment_from_table(&seg, base)],
+                    _ => Vec::new(),
+                })
+                .collect()
+        }
         _ => Vec::new(),
     }
+}
+
+fn segment_from_table(seg: &Table, base: Style) -> Segment {
+    let text: String = seg.get("text").unwrap_or_default();
+    let style = style_from_table(seg, base);
+    let tab = seg
+        .get::<Option<i64>>("tab")
+        .ok()
+        .flatten()
+        .and_then(|n| (n >= 1).then_some((n - 1) as usize));
+    Segment { text, style, tab }
 }
 
 fn style_from_table(t: &Table, base: Style) -> Style {
@@ -485,35 +590,15 @@ fn read_config(lua: &Lua, warnings: &mut Vec<String>) -> Result<Config, String> 
         )),
     }
 
+    let status_fns: Table = krax.get("_status_fns").map_err(lua_err)?;
     if let Some(status) = krax.get::<Option<Table>>("status").map_err(lua_err)? {
-        let sc = &mut cfg.status;
-        if let Ok(Some(e)) = status.get::<Option<bool>>("enabled") {
-            sc.enabled = e;
-        }
-        match status.get::<Option<String>>("position") {
-            Ok(Some(p)) if p == "top" => sc.position = StatusPosition::Top,
-            Ok(Some(p)) if p == "bottom" => sc.position = StatusPosition::Bottom,
-            Ok(Some(p)) => warnings.push(format!(
-                "status.position must be 'top' or 'bottom', not '{p}'"
-            )),
-            _ => {}
-        }
-        if let Ok(Some(ms)) = status.get::<Option<u64>>("interval_ms") {
-            sc.interval_ms = ms.clamp(100, 60_000);
-        }
-        for (key, slot) in [
-            ("style", &mut sc.style),
-            ("session", &mut sc.session_style),
-            ("tab", &mut sc.tab_style),
-            ("active_tab", &mut sc.active_tab_style),
-            ("mode", &mut sc.mode_style),
-        ] {
-            if let Ok(Some(t)) = status.get::<Option<Table>>(key) {
-                *slot = style_from_table(&t, *slot);
-            }
-        }
-        sc.has_left = matches!(status.get::<Value>("left"), Ok(Value::Function(_)));
-        sc.has_right = matches!(status.get::<Value>("right"), Ok(Value::Function(_)));
+        read_status(
+            &status,
+            &status_fns,
+            &mut cfg.status,
+            cfg.border.inactive,
+            warnings,
+        )?;
     }
 
     // Keys: keyed registration over the defaults.
@@ -865,6 +950,343 @@ fn read_animations(t: &Table, anims: &mut Animations, warnings: &mut Vec<String>
     }
 }
 
+const STATUS_KEYS: &[&str] = &[
+    "enabled",
+    "position",
+    "preset",
+    "interval_ms",
+    "padding",
+    "fill",
+    "fill_style",
+    "border",
+    "separator",
+    "tab_separator",
+    "style",
+    "session",
+    "tab",
+    "active_tab",
+    "mode",
+    "left",
+    "center",
+    "right",
+    "tab_format",
+    "session_format",
+    "show_mode",
+    "show_message",
+];
+
+fn read_status(
+    status: &Table,
+    status_fns: &Table,
+    sc: &mut StatusConfig,
+    border_inactive: Color,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    for pair in status.pairs::<Value, Value>() {
+        if let Ok((Value::String(k), _)) = pair {
+            let name = k.to_string_lossy();
+            if !STATUS_KEYS.contains(&name.as_str()) {
+                warnings.push(format!("krax.status: unknown setting '{name}'"));
+            }
+        }
+    }
+
+    // Apply preset first so every explicit assignment overrides it cleanly.
+    match status.get::<Value>("preset").map_err(lua_err)? {
+        Value::Nil => {}
+        Value::String(s) => {
+            let name = s.to_string_lossy();
+            match StatusPreset::from_name(&name) {
+                Some(p) => *sc = StatusConfig::from_preset(p),
+                None => warnings.push(format!(
+                    "krax.status.preset: unknown preset '{name}' (use default, pills, powerline or minimal)"
+                )),
+            }
+        }
+        other => warnings.push(format!(
+            "krax.status.preset: expected string, got {}",
+            other.type_name()
+        )),
+    }
+
+    if let Ok(Some(e)) = status.get::<Option<bool>>("enabled") {
+        sc.enabled = e;
+    }
+    match status.get::<Option<String>>("position") {
+        Ok(Some(p)) if p == "top" => sc.position = StatusPosition::Top,
+        Ok(Some(p)) if p == "bottom" => sc.position = StatusPosition::Bottom,
+        Ok(Some(p)) => warnings.push(format!(
+            "status.position must be 'top' or 'bottom', not '{p}'"
+        )),
+        _ => {}
+    }
+    if let Ok(Some(ms)) = status.get::<Option<u64>>("interval_ms") {
+        sc.interval_ms = ms.clamp(100, 60_000);
+    }
+    match status.get::<Value>("padding").map_err(lua_err)? {
+        Value::Nil => {}
+        Value::Integer(n) if (0..=16).contains(&n) => sc.padding = n as u16,
+        Value::Number(n) if (0.0..=16.0).contains(&n) => sc.padding = n as u16,
+        Value::Integer(_) | Value::Number(_) => {
+            warnings.push("krax.status.padding: must be between 0 and 16".into());
+        }
+        other => warnings.push(format!(
+            "krax.status.padding: expected integer, got {}",
+            other.type_name()
+        )),
+    }
+    if let Ok(Some(v)) = status.get::<Option<bool>>("show_mode") {
+        sc.show_mode = v;
+    }
+    if let Ok(Some(v)) = status.get::<Option<bool>>("show_message") {
+        sc.show_message = v;
+    }
+
+    // Base style first, so separators and fill inherit its background.
+    if let Ok(Some(t)) = status.get::<Option<Table>>("style") {
+        sc.style = style_from_table(&t, sc.style);
+        sc.separator.style = sc.style;
+        sc.tab_separator.style = sc.style;
+        if let Some(fs) = &mut sc.fill_style {
+            fs.bg = sc.style.bg;
+        }
+    }
+    for (key, slot) in [
+        ("session", &mut sc.session_style),
+        ("tab", &mut sc.tab_style),
+        ("active_tab", &mut sc.active_tab_style),
+        ("mode", &mut sc.mode_style),
+    ] {
+        if let Ok(Some(t)) = status.get::<Option<Table>>(key) {
+            *slot = style_from_table(&t, *slot);
+        }
+    }
+
+    match status.get::<Value>("fill").map_err(lua_err)? {
+        Value::Nil => {}
+        Value::String(s) => {
+            let text = s.to_string_lossy();
+            if let Some(ch) = text.chars().next() {
+                sc.fill = ch.to_string();
+            } else {
+                sc.fill = " ".into();
+            }
+        }
+        other => warnings.push(format!(
+            "krax.status.fill: expected string, got {}",
+            other.type_name()
+        )),
+    }
+    if let Ok(Some(t)) = status.get::<Option<Table>>("fill_style") {
+        let base = sc.fill_style.unwrap_or(sc.style);
+        sc.fill_style = Some(style_from_table(&t, base));
+    }
+
+    read_status_separator(status, "separator", &mut sc.separator, sc.style, warnings)?;
+    read_status_separator(
+        status,
+        "tab_separator",
+        &mut sc.tab_separator,
+        sc.style,
+        warnings,
+    )?;
+    read_status_border(status, sc, border_inactive, warnings)?;
+
+    let mut left_legacy_fn = false;
+    let mut right_legacy_fn = false;
+    let mut next_fn_idx = 0usize;
+
+    for (key, is_left, is_right) in [
+        ("left", true, false),
+        ("center", false, false),
+        ("right", false, true),
+    ] {
+        let val = status.get::<Value>(key).map_err(lua_err)?;
+        if matches!(val, Value::Nil) {
+            continue;
+        }
+        let mut was_single_fn = false;
+        let items = read_status_zone(
+            key,
+            val,
+            status_fns,
+            &mut next_fn_idx,
+            sc.style,
+            &mut was_single_fn,
+            warnings,
+        )?;
+        if is_left {
+            sc.left = items;
+            left_legacy_fn = was_single_fn;
+        } else if is_right {
+            sc.right = items;
+            right_legacy_fn = was_single_fn;
+        } else {
+            sc.center = items;
+        }
+    }
+
+    // Backwards compatibility: existing configs that assign only a single
+    // function `krax.status.left = fn` keep tabs right after it unless the
+    // user placed `"tabs"` somewhere else explicitly.
+    if left_legacy_fn && !sc.has_widget(StatusWidget::Tabs) {
+        sc.left.push(StatusItem::Widget(StatusWidget::Tabs));
+    }
+    // Same for `krax.status.right = fn`: keep mode/message unless placed.
+    if right_legacy_fn {
+        if sc.show_mode && !sc.has_widget(StatusWidget::Mode) {
+            sc.right.insert(0, StatusItem::Widget(StatusWidget::Mode));
+        }
+        if sc.show_message && !sc.has_widget(StatusWidget::Message) {
+            sc.right
+                .insert(0, StatusItem::Widget(StatusWidget::Message));
+        }
+    }
+
+    sc.lua_fn_count = next_fn_idx;
+
+    match status.get::<Value>("tab_format").map_err(lua_err)? {
+        Value::Nil | Value::Boolean(false) => sc.has_tab_format = false,
+        Value::Function(_) => sc.has_tab_format = true,
+        other => warnings.push(format!(
+            "krax.status.tab_format: expected function or false, got {}",
+            other.type_name()
+        )),
+    }
+    match status.get::<Value>("session_format").map_err(lua_err)? {
+        Value::Nil | Value::Boolean(false) => sc.has_session_format = false,
+        Value::Function(_) => sc.has_session_format = true,
+        other => warnings.push(format!(
+            "krax.status.session_format: expected function or false, got {}",
+            other.type_name()
+        )),
+    }
+
+    Ok(())
+}
+
+fn read_status_separator(
+    status: &Table,
+    key: &str,
+    slot: &mut Segment,
+    base: Style,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    match status.get::<Value>(key).map_err(lua_err)? {
+        Value::Nil => {}
+        Value::Boolean(false) => *slot = Segment::new("", base),
+        Value::String(s) => *slot = Segment::new(s.to_string_lossy(), base),
+        Value::Table(t) => *slot = segment_from_table(&t, base),
+        other => warnings.push(format!(
+            "krax.status.{key}: expected string, table or false, got {}",
+            other.type_name()
+        )),
+    }
+    Ok(())
+}
+
+fn read_status_border(
+    status: &Table,
+    sc: &mut StatusConfig,
+    border_inactive: Color,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    let default_style = Style::fg(border_inactive).with_bg(sc.style.bg);
+    match status.get::<Value>("border").map_err(lua_err)? {
+        Value::Nil => {}
+        Value::Boolean(false) => sc.border = None,
+        Value::Boolean(true) => {
+            sc.border = Some(StatusBorder {
+                ch: "─".into(),
+                style: default_style,
+            });
+        }
+        Value::String(s) => {
+            let text = s.to_string_lossy();
+            let ch = text.chars().next().map_or("─".into(), |c| c.to_string());
+            sc.border = Some(StatusBorder {
+                ch,
+                style: default_style,
+            });
+        }
+        Value::Table(t) => {
+            let ch = t
+                .get::<Option<String>>("char")
+                .ok()
+                .flatten()
+                .and_then(|s| s.chars().next().map(|c| c.to_string()))
+                .unwrap_or_else(|| "─".into());
+            let style = style_from_table(&t, default_style);
+            sc.border = Some(StatusBorder { ch, style });
+        }
+        other => warnings.push(format!(
+            "krax.status.border: expected boolean, string or table, got {}",
+            other.type_name()
+        )),
+    }
+    Ok(())
+}
+
+fn read_status_zone(
+    zone: &str,
+    val: Value,
+    status_fns: &Table,
+    next_fn_idx: &mut usize,
+    base: Style,
+    was_single_fn: &mut bool,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<StatusItem>, String> {
+    let mut register_fn = |f: Function| -> Result<StatusItem, String> {
+        let idx = *next_fn_idx;
+        *next_fn_idx += 1;
+        status_fns.set(idx + 1, f).map_err(lua_err)?;
+        Ok(StatusItem::Lua(idx))
+    };
+
+    match val {
+        Value::Boolean(false) => Ok(Vec::new()),
+        Value::Function(f) => {
+            *was_single_fn = true;
+            Ok(vec![register_fn(f)?])
+        }
+        Value::String(s) => Ok(vec![parse_status_str(&s.to_string_lossy(), base)]),
+        Value::Table(t) => {
+            if let Ok(Some(_)) = t.get::<Option<String>>("text") {
+                return Ok(vec![StatusItem::Literal(segment_from_table(&t, base))]);
+            }
+            let mut items = Vec::new();
+            for entry in t.sequence_values::<Value>() {
+                match entry.map_err(lua_err)? {
+                    Value::String(s) => items.push(parse_status_str(&s.to_string_lossy(), base)),
+                    Value::Function(f) => items.push(register_fn(f)?),
+                    Value::Table(seg) => {
+                        items.push(StatusItem::Literal(segment_from_table(&seg, base)));
+                    }
+                    other => warnings.push(format!(
+                        "krax.status.{zone}: items must be widget names, tables or functions, got {}",
+                        other.type_name()
+                    )),
+                }
+            }
+            Ok(items)
+        }
+        other => {
+            warnings.push(format!(
+                "krax.status.{zone}: expected function, table, string or false, got {}",
+                other.type_name()
+            ));
+            Ok(Vec::new())
+        }
+    }
+}
+
+fn parse_status_str(s: &str, base: Style) -> StatusItem {
+    match StatusWidget::from_name(s) {
+        Some(w) => StatusItem::Widget(w),
+        None => StatusItem::Literal(Segment::new(s, base)),
+    }
+}
+
 // ------------------------------------------------------- host primitives
 
 struct StreamHandle(RefCell<Option<UnixStream>>);
@@ -1049,6 +1471,129 @@ mod tests {
         assert_eq!(cfg.animations.style, AnimStyle::Rain, "keeps the default");
         let w = host.warnings.join("\n");
         assert!(w.contains("'shockwave' is a pulse effect"), "{w}");
+    }
+
+    #[test]
+    fn status_presets_zones_chrome_and_formatters_work() {
+        let (host, cfg) = host_with(
+            r##"
+            local krax = require("krax")
+            krax.status.preset = "pills"
+            krax.status.position = "top"
+            krax.status.padding = 2
+            krax.status.fill = "─"
+            krax.status.fill_style = { fg = "#414868" }
+            krax.status.border = { char = "━", fg = "#7aa2f7" }
+            krax.status.separator = { text = " │ ", fg = "#565f89" }
+            krax.status.tab_separator = " "
+            krax.status.left = { "session", { text = "●", fg = "#9ece6a" }, function(ctx) return "ok" end }
+            krax.status.center = { "tabs" }
+            krax.status.right = { "cwd", "pane", "clock" }
+            krax.status.tab_format = function(tab)
+                return { { text = " " .. tab.index .. ":" .. tab.name .. " ", bold = tab.active } }
+            end
+            krax.status.session_format = function(s)
+                return " " .. s.name .. " (" .. s.tabs .. ") "
+            end
+            "##,
+        )
+        .unwrap();
+        assert!(host.warnings.is_empty(), "{:?}", host.warnings);
+        let s = &cfg.status;
+        assert_eq!(s.preset, StatusPreset::Pills);
+        assert_eq!(s.position, StatusPosition::Top);
+        assert_eq!(s.padding, 2);
+        assert_eq!(s.fill, "─");
+        assert_eq!(s.border.as_ref().map(|b| b.ch.as_str()), Some("━"));
+        assert_eq!(s.separator.text, " │ ");
+        assert_eq!(s.tab_separator.text, " ");
+        assert_eq!(s.left.len(), 3);
+        assert_eq!(s.left[0], StatusItem::Widget(StatusWidget::Session));
+        assert!(matches!(s.left[1], StatusItem::Literal(_)));
+        assert_eq!(s.left[2], StatusItem::Lua(0));
+        assert_eq!(s.center, [StatusItem::Widget(StatusWidget::Tabs)]);
+        assert_eq!(
+            s.right,
+            [
+                StatusItem::Widget(StatusWidget::Cwd),
+                StatusItem::Widget(StatusWidget::Pane),
+                StatusItem::Widget(StatusWidget::Clock),
+            ]
+        );
+        assert_eq!(s.lua_fn_count, 1);
+        assert!(s.has_tab_format);
+        assert!(s.has_session_format);
+        assert!(s.has_lua_fns());
+    }
+
+    #[test]
+    fn legacy_status_functions_preserve_tabs_and_mode_without_duplicating() {
+        let (host, cfg) = host_with(
+            r##"
+            local krax = require("krax")
+            krax.status.left = function() return " L " end
+            krax.status.right = function() return " R " end
+            "##,
+        )
+        .unwrap();
+        assert!(host.warnings.is_empty(), "{:?}", host.warnings);
+        assert_eq!(
+            cfg.status.left,
+            [StatusItem::Lua(0), StatusItem::Widget(StatusWidget::Tabs)]
+        );
+        assert_eq!(
+            cfg.status.right,
+            [
+                StatusItem::Widget(StatusWidget::Message),
+                StatusItem::Widget(StatusWidget::Mode),
+                StatusItem::Lua(1),
+            ]
+        );
+
+        // Placing tabs in center avoids duplicating tabs after a legacy left fn.
+        let (host, cfg) = host_with(
+            r##"
+            local krax = require("krax")
+            krax.status.left = function() return " L " end
+            krax.status.center = { "tabs" }
+            "##,
+        )
+        .unwrap();
+        assert!(host.warnings.is_empty(), "{:?}", host.warnings);
+        assert_eq!(cfg.status.left, [StatusItem::Lua(0)]);
+        assert_eq!(cfg.status.center, [StatusItem::Widget(StatusWidget::Tabs)]);
+
+        // `false` clears a zone cleanly.
+        let (host, cfg) = host_with(
+            r##"
+            local krax = require("krax")
+            krax.status.left = false
+            krax.status.right = false
+            "##,
+        )
+        .unwrap();
+        assert!(host.warnings.is_empty(), "{:?}", host.warnings);
+        assert!(cfg.status.left.is_empty());
+        assert!(cfg.status.right.is_empty());
+    }
+
+    #[test]
+    fn bad_status_settings_warn_and_keep_defaults() {
+        let (host, cfg) = host_with(
+            r##"
+            local krax = require("krax")
+            krax.status.preset = "neon"
+            krax.status.padding = 99
+            krax.status.bogus = true
+            "##,
+        )
+        .unwrap();
+        assert_eq!(cfg.status.preset, StatusPreset::Default);
+        assert_eq!(cfg.status.padding, 0);
+        let w = host.warnings.join("\n");
+        assert!(w.contains("unknown preset 'neon'"), "{w}");
+        assert!(w.contains("padding: must be between 0 and 16"), "{w}");
+        assert!(w.contains("unknown setting 'bogus'"), "{w}");
     }
 
     #[test]

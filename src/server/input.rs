@@ -883,17 +883,15 @@ impl State {
             self.drag_selection(cid, sid, pane, ev, area_y);
             return;
         }
-        let status_row = if self.config.status.enabled {
-            Some(if area_y == 1 { 0 } else { crows - 1 })
-        } else {
-            None
-        };
-        if Some(ev.row) == status_row {
+        if self.status_row(crows) == Some(ev.row) {
             if ev.kind == MouseKind::Down
                 && let Some(i) = self.status_tab_at(cid, ev.col)
             {
                 self.select_tab(sid, i);
             }
+            return;
+        }
+        if self.status_border_row(crows) == Some(ev.row) {
             return;
         }
         let Some(row) = ev.row.checked_sub(area_y) else {

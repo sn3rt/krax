@@ -51,7 +51,16 @@ krax.animations = { show = 360, hide = 380, style = "rain" }
 -- line, alt+drag a block.
 krax.selection = { copy_on_select = true, bg = "#33467c" }
 
--- Status bar.
+-- Status bar. Start from a preset ("default", "pills", "powerline", "minimal")
+-- and override any zone (left / center / right), chrome (position, padding,
+-- fill, border, separator, tab_separator), style, or formatter (tab_format,
+-- session_format). Built-in widgets: "session", "tabs", "mode", "message",
+-- "clock", "cwd", "pane", "float", "zoom".
+-- krax.status.preset = "pills"
+-- krax.status.border = { char = "─", fg = "#414868" }
+-- krax.status.left   = { "session", "cwd" }
+-- krax.status.center = { "tabs" }
+-- krax.status.right  = { "message", "mode", "pane", "clock" }
 krax.status.position = "bottom"
 krax.status.style = { bg = "#1a1b26", fg = "#a9b1d6" }
 krax.status.session = { bg = "#7aa2f7", fg = "#1a1b26", bold = true }

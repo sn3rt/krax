@@ -797,7 +797,7 @@ impl Server {
                     .values()
                     .map(|c| (c.id, c.conn))
                     .collect::<Vec<_>>(),
-                s.enabled && (s.has_left || s.has_right),
+                s.enabled && s.has_lua_fns(),
             )
         };
         for (cid, conn) in cids {
@@ -807,17 +807,23 @@ impl Server {
                 self.state.borrow_mut().dirty = true;
                 continue;
             }
-            if has_status_fn
-                && self
-                    .last_status_eval
+            let sig_changed = has_status_fn && {
+                let st = self.state.borrow();
+                st.clients
                     .get(&cid)
-                    .is_none_or(|t| t.elapsed() >= STATUS_EVAL)
+                    .is_some_and(|c| c.status.sig != st.status_sig(cid))
+            };
+            if has_status_fn
+                && (sig_changed
+                    || self
+                        .last_status_eval
+                        .get(&cid)
+                        .is_none_or(|t| t.elapsed() >= STATUS_EVAL))
             {
                 self.last_status_eval.insert(cid, Instant::now());
-                let (left, right) = self.lua.render_status(cid);
+                let snap = self.lua.render_status(cid);
                 if let Some(c) = self.state.borrow_mut().clients.get_mut(&cid) {
-                    c.status_left = left;
-                    c.status_right = right;
+                    c.status = snap;
                 }
             }
             let out = self.state.borrow_mut().render_client(cid);

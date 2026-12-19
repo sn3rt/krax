@@ -14,6 +14,7 @@ krax.selection = {}
 krax.picker = {}
 
 krax._callbacks = {}
+krax._status_fns = {}
 
 -- Events: list-form registration, as often as you like. One handler raising
 -- is reported and the others still run.

@@ -192,35 +192,261 @@ pub enum StatusPosition {
     Bottom,
 }
 
+/// One styled run of text in the status bar. When `tab` is set, clicking any
+/// cell of this segment switches to that (0-based) tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Segment {
+    pub text: String,
+    pub style: Style,
+    pub tab: Option<usize>,
+}
+
+impl Segment {
+    pub fn new(text: impl Into<String>, style: Style) -> Self {
+        Segment {
+            text: text.into(),
+            style,
+            tab: None,
+        }
+    }
+
+    pub fn with_tab(mut self, tab: usize) -> Self {
+        self.tab = Some(tab);
+        self
+    }
+}
+
+/// Built-in status bar widgets usable by name in `left`, `center` and `right`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusWidget {
+    Session,
+    Tabs,
+    Mode,
+    Message,
+    Clock,
+    Cwd,
+    Pane,
+    Float,
+    Zoom,
+}
+
+impl StatusWidget {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "session" => Some(Self::Session),
+            "tabs" => Some(Self::Tabs),
+            "mode" => Some(Self::Mode),
+            "message" => Some(Self::Message),
+            "clock" => Some(Self::Clock),
+            "cwd" => Some(Self::Cwd),
+            "pane" => Some(Self::Pane),
+            "float" => Some(Self::Float),
+            "zoom" => Some(Self::Zoom),
+            _ => None,
+        }
+    }
+}
+
+/// One entry in a status bar zone (`left`, `center`, or `right`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StatusItem {
+    /// A built-in widget (`"session"`, `"tabs"`, `"clock"`, …).
+    Widget(StatusWidget),
+    /// A static styled segment (literal text or `{ text = ..., fg = ..., ... }`).
+    Literal(Segment),
+    /// Index into `krax._status_fns` evaluated with `ctx`.
+    Lua(usize),
+}
+
+/// Optional 1-row divider between the panes and the status bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusBorder {
+    pub ch: String,
+    pub style: Style,
+}
+
+/// Starting looks for `krax.status.preset`: sets sensible layout, separators
+/// and caps that individual fields can still override afterwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StatusPreset {
+    #[default]
+    Default,
+    Pills,
+    Powerline,
+    Minimal,
+}
+
+impl StatusPreset {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "default" => Some(Self::Default),
+            "pills" => Some(Self::Pills),
+            "powerline" => Some(Self::Powerline),
+            "minimal" => Some(Self::Minimal),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StatusConfig {
     pub enabled: bool,
     pub position: StatusPosition,
+    pub preset: StatusPreset,
     pub style: Style,
+    pub fill: String,
+    pub fill_style: Option<Style>,
+    pub padding: u16,
+    pub border: Option<StatusBorder>,
+    pub separator: Segment,
+    pub tab_separator: Segment,
     pub session_style: Style,
     pub tab_style: Style,
     pub active_tab_style: Style,
     pub mode_style: Style,
-    /// Whether `krax.status.left` / `right` render functions are set.
-    pub has_left: bool,
-    pub has_right: bool,
+    pub left: Vec<StatusItem>,
+    pub center: Vec<StatusItem>,
+    pub right: Vec<StatusItem>,
+    /// Number of Lua status item callbacks registered in `krax._status_fns`.
+    pub lua_fn_count: usize,
+    /// Whether `krax.status.tab_format` is set.
+    pub has_tab_format: bool,
+    /// Whether `krax.status.session_format` is set.
+    pub has_session_format: bool,
+    /// Show mode/message automatically in `right` when not placed explicitly.
+    pub show_mode: bool,
+    pub show_message: bool,
     pub interval_ms: u64,
+}
+
+impl StatusConfig {
+    pub fn from_preset(preset: StatusPreset) -> Self {
+        use StatusItem::Widget as W;
+        use StatusWidget::*;
+
+        let base = Style::fg(Color::Idx(7)).with_bg(Color::Default);
+        match preset {
+            StatusPreset::Default => StatusConfig {
+                enabled: true,
+                position: StatusPosition::Bottom,
+                preset,
+                style: base,
+                fill: " ".into(),
+                fill_style: None,
+                padding: 0,
+                border: None,
+                separator: Segment::new(" ", base),
+                tab_separator: Segment::new("", base),
+                session_style: Style::fg(Color::Idx(0)).with_bg(Color::Idx(4)).bold(),
+                tab_style: Style::fg(Color::Idx(8)),
+                active_tab_style: Style::fg(Color::Idx(4)).bold(),
+                mode_style: Style::fg(Color::Idx(0)).with_bg(Color::Idx(3)).bold(),
+                left: vec![W(Session), W(Tabs)],
+                center: Vec::new(),
+                right: vec![W(Message), W(Mode), W(Clock)],
+                lua_fn_count: 0,
+                has_tab_format: false,
+                has_session_format: false,
+                show_mode: true,
+                show_message: true,
+                interval_ms: 1000,
+            },
+            StatusPreset::Pills => StatusConfig {
+                enabled: true,
+                position: StatusPosition::Bottom,
+                preset,
+                style: base,
+                fill: " ".into(),
+                fill_style: None,
+                padding: 1,
+                border: None,
+                separator: Segment::new(" ", base),
+                tab_separator: Segment::new(" ", base),
+                session_style: Style::fg(Color::Idx(0)).with_bg(Color::Idx(4)).bold(),
+                tab_style: Style::fg(Color::Idx(7)).with_bg(Color::Idx(8)),
+                active_tab_style: Style::fg(Color::Idx(0)).with_bg(Color::Idx(4)).bold(),
+                mode_style: Style::fg(Color::Idx(0)).with_bg(Color::Idx(3)).bold(),
+                left: vec![W(Session), W(Cwd)],
+                center: vec![W(Tabs)],
+                right: vec![W(Message), W(Mode), W(Clock)],
+                lua_fn_count: 0,
+                has_tab_format: false,
+                has_session_format: false,
+                show_mode: true,
+                show_message: true,
+                interval_ms: 1000,
+            },
+            StatusPreset::Powerline => StatusConfig {
+                enabled: true,
+                position: StatusPosition::Bottom,
+                preset,
+                style: base,
+                fill: " ".into(),
+                fill_style: None,
+                padding: 0,
+                border: None,
+                separator: Segment::new("", base),
+                tab_separator: Segment::new("", base),
+                session_style: Style::fg(Color::Idx(0)).with_bg(Color::Idx(4)).bold(),
+                tab_style: Style::fg(Color::Idx(7)).with_bg(Color::Idx(8)),
+                active_tab_style: Style::fg(Color::Idx(0)).with_bg(Color::Idx(6)).bold(),
+                mode_style: Style::fg(Color::Idx(0)).with_bg(Color::Idx(3)).bold(),
+                left: vec![W(Session), W(Tabs)],
+                center: Vec::new(),
+                right: vec![W(Message), W(Mode), W(Cwd), W(Clock)],
+                lua_fn_count: 0,
+                has_tab_format: false,
+                has_session_format: false,
+                show_mode: true,
+                show_message: true,
+                interval_ms: 1000,
+            },
+            StatusPreset::Minimal => StatusConfig {
+                enabled: true,
+                position: StatusPosition::Bottom,
+                preset,
+                style: base,
+                fill: "─".into(),
+                fill_style: Some(Style::fg(Color::Idx(8)).with_bg(Color::Default)),
+                padding: 1,
+                border: None,
+                separator: Segment::new("  ", base),
+                tab_separator: Segment::new(" ", base),
+                session_style: Style::fg(Color::Idx(4)).bold(),
+                tab_style: Style::fg(Color::Idx(8)),
+                active_tab_style: Style::fg(Color::Idx(7)).bold(),
+                mode_style: Style::fg(Color::Idx(3)).bold(),
+                left: vec![W(Session)],
+                center: vec![W(Tabs)],
+                right: vec![W(Message), W(Mode), W(Clock)],
+                lua_fn_count: 0,
+                has_tab_format: false,
+                has_session_format: false,
+                show_mode: true,
+                show_message: true,
+                interval_ms: 1000,
+            },
+        }
+    }
+
+    /// Whether any Lua status callbacks need periodic evaluation.
+    pub fn has_lua_fns(&self) -> bool {
+        self.lua_fn_count > 0 || self.has_tab_format || self.has_session_format
+    }
+
+    /// Whether `widget` appears anywhere in `left`, `center`, or `right`.
+    pub fn has_widget(&self, widget: StatusWidget) -> bool {
+        self.left
+            .iter()
+            .chain(&self.center)
+            .chain(&self.right)
+            .any(|item| matches!(item, StatusItem::Widget(w) if *w == widget))
+    }
 }
 
 impl Default for StatusConfig {
     fn default() -> Self {
-        StatusConfig {
-            enabled: true,
-            position: StatusPosition::Bottom,
-            style: Style::fg(Color::Idx(7)).with_bg(Color::Default),
-            session_style: Style::fg(Color::Idx(0)).with_bg(Color::Idx(4)).bold(),
-            tab_style: Style::fg(Color::Idx(8)),
-            active_tab_style: Style::fg(Color::Idx(4)).bold(),
-            mode_style: Style::fg(Color::Idx(0)).with_bg(Color::Idx(3)).bold(),
-            has_left: false,
-            has_right: false,
-            interval_ms: 1000,
-        }
+        Self::from_preset(StatusPreset::Default)
     }
 }
 

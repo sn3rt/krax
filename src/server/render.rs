@@ -14,10 +14,12 @@ use serde_json::json;
 use super::grid::{Cell, Color, CursorShape, CursorState, Grid, Style, attr};
 use super::layout::{Axis, Rect, Sep};
 use super::state::{
-    Client, ClientId, Float, Ghost, Job, Mode, PickerEntry, Segment, SessionId, State, float_rect,
-    tab_rects,
+    Client, ClientId, Float, Ghost, Job, Mode, PickerEntry, Segment, Session, SessionId, State,
+    StatusSnapshot, float_rect, tab_rects,
 };
-use crate::config::{Animations, SelectionConfig, StatusPosition};
+use crate::config::{
+    Animations, SelectionConfig, StatusConfig, StatusItem, StatusPreset, StatusWidget,
+};
 use crate::proto::{AttachTarget, Hello, ServerMsg};
 
 const MESSAGE_TTL: Duration = Duration::from_secs(3);
@@ -82,8 +84,7 @@ impl State {
                 last_used: now,
                 title: String::new(),
                 passthrough: Vec::new(),
-                status_left: None,
-                status_right: None,
+                status: StatusSnapshot::default(),
                 mouse_pane: None,
                 mouse_buttons: 0,
                 selecting: None,
@@ -383,15 +384,20 @@ impl State {
             }
         }
 
-        // Status bar.
-        let status_row = if self.config.status.position == StatusPosition::Top {
-            0
-        } else {
-            c.rows - 1
-        };
+        // Status bar (and optional 1-row divider border).
         let mut tab_hits = Vec::new();
         let mut cursor_override = None;
-        if status_on {
+        if let Some(border_row) = self.status_border_row(c.rows)
+            && let Some(b) = &self.config.status.border
+        {
+            let cell = Cell {
+                text: CompactString::from(b.ch.as_str()),
+                width: 1,
+                style: b.style,
+            };
+            grid.fill(0, border_row, c.cols, 1, &cell);
+        }
+        if let Some(status_row) = self.status_row(c.rows) {
             let (hits, prompt_cursor) = self.draw_status(&mut grid, c, status_row);
             tab_hits = hits;
             cursor_override = prompt_cursor;
@@ -544,94 +550,276 @@ impl State {
     ) -> (Vec<TabHit>, Option<(u16, u16)>) {
         let st = &self.config.status;
         let cols = c.cols;
-        grid.fill(0, row, cols, 1, &Cell::blank(st.style));
+        let fill_style = st.fill_style.unwrap_or(st.style);
+        let fill_cell = Cell {
+            text: CompactString::from(st.fill.as_str()),
+            width: 1,
+            style: fill_style,
+        };
+        grid.fill(0, row, cols, 1, &fill_cell);
         let Some(s) = self.session(c.session) else {
             return (Vec::new(), None);
         };
 
         if let Mode::Prompt(p) = &c.mode {
+            let pad = st.padding.min(cols / 4);
             let text = format!(" {}: ", p.label);
-            let x = grid.put_str(0, row, &text, st.mode_style, cols);
+            let x = grid.put_str(pad, row, &text, st.mode_style, cols);
             let end = grid.put_str(x, row, &p.input, st.style, cols);
             return (Vec::new(), Some((end.min(cols.saturating_sub(1)), row)));
         }
 
-        let mut x = 0u16;
-        match &c.status_left {
-            Some(segs) => {
-                for seg in segs {
-                    x = grid.put_str(x, row, &seg.text, seg.style, cols);
+        let mut left = self.build_status_zone(&st.left, c, s, false);
+        let mut center = self.build_status_zone(&st.center, c, s, false);
+        let mut right_items = st.right.clone();
+        // Keep mode & transient notifications visible even if a custom layout
+        // omitted them, unless the user explicitly turned them off.
+        if st.show_mode && !st.has_widget(StatusWidget::Mode) {
+            right_items.insert(0, StatusItem::Widget(StatusWidget::Mode));
+        }
+        if st.show_message && !st.has_widget(StatusWidget::Message) {
+            right_items.insert(0, StatusItem::Widget(StatusWidget::Message));
+        }
+        let mut right = self.build_status_zone(&right_items, c, s, true);
+
+        if st.preset == StatusPreset::Powerline {
+            left = apply_powerline(left, st.style.bg, false);
+            center = apply_powerline(center, st.style.bg, false);
+            right = apply_powerline(right, st.style.bg, true);
+        }
+
+        let pad = st.padding.min(cols / 4);
+        let inner_end = cols.saturating_sub(pad);
+        let right_w = segments_width(&right);
+        let right_x = inner_end.saturating_sub(right_w).max(pad);
+        let left_limit = if right_w > 0 {
+            right_x.saturating_sub(1).max(pad)
+        } else {
+            inner_end
+        };
+
+        let mut hits: Vec<TabHit> = Vec::new();
+        let left_end = paint_segments(grid, row, pad, left_limit, &left, &mut hits);
+        if right_w > 0 {
+            paint_segments(grid, row, right_x, inner_end, &right, &mut hits);
+        }
+
+        let center_w = segments_width(&center);
+        if center_w > 0 {
+            let min_x = if left_end > pad {
+                left_end.saturating_add(1)
+            } else {
+                pad
+            };
+            let max_end = if right_w > 0 {
+                right_x.saturating_sub(1)
+            } else {
+                inner_end
+            };
+            if min_x < max_end {
+                let avail = max_end - min_x;
+                let ideal = cols.saturating_sub(center_w) / 2;
+                let cx = if center_w >= avail {
+                    min_x
+                } else {
+                    ideal.clamp(min_x, max_end - center_w)
+                };
+                paint_segments(grid, row, cx, max_end, &center, &mut hits);
+            }
+        }
+
+        (hits, None)
+    }
+
+    fn build_status_zone(
+        &self,
+        items: &[StatusItem],
+        c: &Client,
+        s: &Session,
+        _is_right: bool,
+    ) -> Vec<Segment> {
+        let st = &self.config.status;
+        let mut out: Vec<Segment> = Vec::new();
+        let mut has_any = false;
+
+        for item in items {
+            let segs = match item {
+                StatusItem::Widget(w) => self.expand_status_widget(*w, c, s, st),
+                StatusItem::Literal(seg) => {
+                    if seg.text.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![seg.clone()]
+                    }
+                }
+                StatusItem::Lua(idx) => c.status.items.get(*idx).cloned().unwrap_or_default(),
+            };
+            if segs.iter().all(|seg| seg.text.is_empty()) {
+                continue;
+            }
+            if has_any && !st.separator.text.is_empty() {
+                out.push(st.separator.clone());
+            }
+            out.extend(segs);
+            has_any = true;
+        }
+        out
+    }
+
+    fn expand_status_widget(
+        &self,
+        widget: StatusWidget,
+        c: &Client,
+        s: &Session,
+        st: &StatusConfig,
+    ) -> Vec<Segment> {
+        let pills = st.preset == StatusPreset::Pills;
+        let bar_bg = st.style.bg;
+        match widget {
+            StatusWidget::Session => {
+                if let Some(custom) = &c.status.session {
+                    return custom.clone();
+                }
+                let text = format!(" {} ", s.name);
+                if pills {
+                    wrap_pill(text, st.session_style, bar_bg, None)
+                } else {
+                    vec![Segment::new(text, st.session_style)]
                 }
             }
-            None => {
-                x = grid.put_str(x, row, &format!(" {} ", s.name), st.session_style, cols);
+            StatusWidget::Tabs => {
+                let mut out = Vec::new();
+                for (i, t) in s.tabs.iter().enumerate() {
+                    let tab_segs = if let Some(custom_tabs) = &c.status.tabs
+                        && let Some(segs) = custom_tabs.get(i)
+                    {
+                        segs.clone()
+                    } else {
+                        let zoom = if t.zoomed { " [Z]" } else { "" };
+                        let label = format!(" {}:{}{} ", i + 1, t.name, zoom);
+                        let style = if i == s.active {
+                            st.active_tab_style
+                        } else {
+                            st.tab_style
+                        };
+                        if pills {
+                            wrap_pill(label, style, bar_bg, Some(i))
+                        } else {
+                            vec![Segment::new(label, style).with_tab(i)]
+                        }
+                    };
+                    if tab_segs.is_empty() {
+                        continue;
+                    }
+                    if !out.is_empty() && !st.tab_separator.text.is_empty() {
+                        out.push(st.tab_separator.clone());
+                    }
+                    out.extend(tab_segs);
+                }
+                out
+            }
+            StatusWidget::Mode => {
+                let badge = match &c.mode {
+                    Mode::Locked => Some(" LOCKED "),
+                    Mode::Scroll(_) => Some(" SCROLL "),
+                    Mode::Picker(_) => Some(" SESSIONS "),
+                    _ => None,
+                };
+                match badge {
+                    Some(b) if pills => wrap_pill(b.into(), st.mode_style, bar_bg, None),
+                    Some(b) => vec![Segment::new(b, st.mode_style)],
+                    None => Vec::new(),
+                }
+            }
+            StatusWidget::Message => match &c.message {
+                Some((msg, _)) => {
+                    let text = format!(" {msg} ");
+                    if pills {
+                        wrap_pill(text, st.mode_style, bar_bg, None)
+                    } else {
+                        vec![Segment::new(text, st.mode_style)]
+                    }
+                }
+                None => Vec::new(),
+            },
+            StatusWidget::Clock => {
+                let text = format!(" {} ", clock());
+                if pills {
+                    wrap_pill(text, st.tab_style, bar_bg, None)
+                } else {
+                    vec![Segment::new(text, st.style)]
+                }
+            }
+            StatusWidget::Cwd => {
+                let cwd = self
+                    .panes
+                    .get(&s.focused_pane())
+                    .and_then(|p| p.cwd())
+                    .map(|p| shorten_home(&p.to_string_lossy()));
+                match cwd {
+                    Some(dir) if !dir.is_empty() => {
+                        let text = format!(" {dir} ");
+                        if pills {
+                            wrap_pill(text, st.tab_style, bar_bg, None)
+                        } else {
+                            vec![Segment::new(text, st.style)]
+                        }
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            StatusWidget::Pane => {
+                let label = self.panes.get(&s.focused_pane()).and_then(|p| {
+                    if !p.process.is_empty() {
+                        Some(p.process.clone())
+                    } else {
+                        let title = p.term.title();
+                        (!title.is_empty()).then_some(title)
+                    }
+                });
+                match label {
+                    Some(name) => {
+                        let text = format!(" {name} ");
+                        if pills {
+                            wrap_pill(text, st.tab_style, bar_bg, None)
+                        } else {
+                            vec![Segment::new(text, st.style)]
+                        }
+                    }
+                    None => Vec::new(),
+                }
+            }
+            StatusWidget::Float => {
+                let name = s
+                    .focused_float()
+                    .or_else(|| s.floats.iter().rev().find(|f| f.visible))
+                    .map(|f| f.spec.title.as_deref().unwrap_or(&f.name));
+                match name {
+                    Some(n) => {
+                        let text = format!(" [{n}] ");
+                        if pills {
+                            wrap_pill(text, st.active_tab_style, bar_bg, None)
+                        } else {
+                            vec![Segment::new(text, st.active_tab_style)]
+                        }
+                    }
+                    None => Vec::new(),
+                }
+            }
+            StatusWidget::Zoom => {
+                let zoomed = s.tabs.get(s.active).is_some_and(|t| t.zoomed);
+                if zoomed {
+                    let text = " [Z] ".to_string();
+                    if pills {
+                        wrap_pill(text, st.mode_style, bar_bg, None)
+                    } else {
+                        vec![Segment::new(text, st.mode_style)]
+                    }
+                } else {
+                    Vec::new()
+                }
             }
         }
-        x = x.saturating_add(1);
-
-        // Right side first, so tabs know how much room they have.
-        let mut right: Vec<Segment> = Vec::new();
-        let badge = match &c.mode {
-            Mode::Locked => Some(" LOCKED "),
-            Mode::Scroll(_) => Some(" SCROLL "),
-            Mode::Picker(_) => Some(" SESSIONS "),
-            _ => None,
-        };
-        if let Some((msg, _)) = &c.message {
-            right.push(Segment {
-                text: format!(" {msg} "),
-                style: st.mode_style,
-            });
-            right.push(Segment {
-                text: " ".into(),
-                style: st.style,
-            });
-        }
-        if let Some(b) = badge {
-            right.push(Segment {
-                text: b.to_string(),
-                style: st.mode_style,
-            });
-            right.push(Segment {
-                text: " ".into(),
-                style: st.style,
-            });
-        }
-        match &c.status_right {
-            Some(segs) => right.extend(segs.iter().cloned()),
-            None => right.push(Segment {
-                text: format!(" {} ", clock()),
-                style: st.style,
-            }),
-        }
-        let right_w: u16 = right
-            .iter()
-            .map(|s| unicode_width::UnicodeWidthStr::width(s.text.as_str()) as u16)
-            .sum();
-        let right_x = cols.saturating_sub(right_w);
-        let mut rx = right_x;
-        for seg in &right {
-            rx = grid.put_str(rx, row, &seg.text, seg.style, cols);
-        }
-
-        let mut hits = Vec::new();
-        for (i, t) in s.tabs.iter().enumerate() {
-            let zoom = if t.zoomed { " [Z]" } else { "" };
-            let label = format!(" {}:{}{} ", i + 1, t.name, zoom);
-            let style = if i == s.active {
-                st.active_tab_style
-            } else {
-                st.tab_style
-            };
-            let start = x;
-            let limit = right_x.saturating_sub(1);
-            if x >= limit {
-                break;
-            }
-            x = grid.put_str(x, row, &label, style, limit);
-            hits.push((start, x, i));
-        }
-        (hits, None)
     }
 
     fn draw_picker(&self, grid: &mut Grid, p: &super::state::PickerState, current: SessionId) {
@@ -1076,4 +1264,173 @@ fn clock() -> String {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&now, &mut tm) };
     format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
+fn shorten_home(path: &str) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && let Some(rest) = path.strip_prefix(&home)
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return format!("~{rest}");
+    }
+    path.to_string()
+}
+
+fn segments_width(segs: &[Segment]) -> u16 {
+    segs.iter()
+        .map(|s| unicode_width::UnicodeWidthStr::width(s.text.as_str()) as u16)
+        .sum()
+}
+
+/// Paint `segs` left-to-right from `start_x` up to `limit`, recording (and
+/// merging contiguous) clickable tab hit ranges. Returns the final x column.
+fn paint_segments(
+    grid: &mut Grid,
+    row: u16,
+    start_x: u16,
+    limit: u16,
+    segs: &[Segment],
+    hits: &mut Vec<TabHit>,
+) -> u16 {
+    let mut x = start_x;
+    for seg in segs {
+        if x >= limit {
+            break;
+        }
+        if seg.text.is_empty() {
+            continue;
+        }
+        let s0 = x;
+        x = grid.put_str(x, row, &seg.text, seg.style, limit);
+        if let Some(tab) = seg.tab
+            && x > s0
+        {
+            if let Some(last) = hits.last_mut()
+                && last.2 == tab
+                && last.1 == s0
+            {
+                last.1 = x;
+            } else {
+                hits.push((s0, x, tab));
+            }
+        }
+    }
+    x
+}
+
+/// Wrap `text` in rounded Nerd Font pill caps (`` / ``) when its background
+/// differs from the bar's background.
+fn wrap_pill(text: String, style: Style, bar_bg: Color, tab: Option<usize>) -> Vec<Segment> {
+    if style.bg == Color::Default || style.bg == bar_bg {
+        return vec![Segment { text, style, tab }];
+    }
+    let cap_style = Style::fg(style.bg).with_bg(bar_bg);
+    vec![
+        Segment {
+            text: "".into(),
+            style: cap_style,
+            tab,
+        },
+        Segment { text, style, tab },
+        Segment {
+            text: "".into(),
+            style: cap_style,
+            tab,
+        },
+    ]
+}
+
+/// Insert Powerline chevron transitions (`` on the left/center, `` on the
+/// right) whenever adjacent segments have distinct backgrounds.
+fn apply_powerline(segs: Vec<Segment>, bar_bg: Color, right: bool) -> Vec<Segment> {
+    if segs.is_empty() {
+        return segs;
+    }
+    let mut out = Vec::with_capacity(segs.len() * 2);
+    if right {
+        let mut prev_bg = bar_bg;
+        for seg in segs {
+            let bg = seg.style.bg;
+            if bg != prev_bg && bg != Color::Default && bg != bar_bg {
+                out.push(Segment {
+                    text: "".into(),
+                    style: Style::fg(bg).with_bg(prev_bg),
+                    tab: seg.tab,
+                });
+            }
+            prev_bg = bg;
+            out.push(seg);
+        }
+    } else {
+        for i in 0..segs.len() {
+            let cur_bg = segs[i].style.bg;
+            let cur_tab = segs[i].tab;
+            let next_bg = segs.get(i + 1).map_or(bar_bg, |s| s.style.bg);
+            out.push(segs[i].clone());
+            if cur_bg != next_bg && cur_bg != Color::Default && cur_bg != bar_bg {
+                out.push(Segment {
+                    text: "".into(),
+                    style: Style::fg(cur_bg).with_bg(next_bg),
+                    tab: cur_tab,
+                });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paint_segments_merges_contiguous_tab_hits_for_pills() {
+        let mut grid = Grid::new(30, 1);
+        let bar_bg = Color::Rgb(0x1a, 0x1b, 0x26);
+        let pill = wrap_pill(
+            " 1:zsh ".into(),
+            Style::fg(Color::Idx(0)).with_bg(Color::Idx(4)),
+            bar_bg,
+            Some(0),
+        );
+        assert_eq!(pill.len(), 3);
+        let mut hits = Vec::new();
+        let end = paint_segments(&mut grid, 0, 2, 30, &pill, &mut hits);
+        assert_eq!(end, 2 + 9); // 1 cap + 7 body + 1 cap
+        assert_eq!(hits, vec![(2, 11, 0)]);
+    }
+
+    #[test]
+    fn powerline_inserts_arrows_between_distinct_backgrounds() {
+        let bar_bg = Color::Default;
+        let segs = vec![
+            Segment::new(" main ", Style::fg(Color::Idx(0)).with_bg(Color::Idx(4))),
+            Segment::new(" 1:sh ", Style::fg(Color::Idx(7)).with_bg(Color::Idx(8))).with_tab(0),
+        ];
+        let left = apply_powerline(segs.clone(), bar_bg, false);
+        let arrows: Vec<&str> = left
+            .iter()
+            .filter(|s| s.text == "")
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(arrows.len(), 2);
+
+        let right = apply_powerline(segs, bar_bg, true);
+        let r_arrows: Vec<&str> = right
+            .iter()
+            .filter(|s| s.text == "")
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(r_arrows.len(), 2);
+    }
+
+    #[test]
+    fn wrap_pill_skips_caps_when_bg_matches_bar() {
+        let bar_bg = Color::Default;
+        let plain = wrap_pill(" 1:sh ".into(), Style::fg(Color::Idx(7)), bar_bg, Some(0));
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].text, " 1:sh ");
+        assert_eq!(plain[0].tab, Some(0));
+    }
 }
