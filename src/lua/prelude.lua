@@ -62,6 +62,7 @@ krax.action = {
   scroll = function() return act("scroll") end,
   copy = function() return act("copy") end,
   reload = function() return act("reload") end,
+  help = function() return act("help") end,
   send = function(text) return act("send", { text = text }) end,
   tab = {
     new = function() return act("tab.new") end,

@@ -26,10 +26,14 @@ krax.keys["alt+e"] = krax.action.float.toggle("lazygit")
 krax.keys["alt+shift+c"] = krax.action.reload()
 
 -- A function bound to a key gets krax.live, bound to the client that pressed it.
-krax.keys["alt+p"] = function(ctx)
-  local pane = ctx.pane()
-  ctx.notify(("%s in %s"):format(pane.process or "?", pane.cwd or "?"))
-end
+-- Wrapping a binding as { fn, desc = "…" } names it in the alt+? key menu.
+krax.keys["alt+p"] = {
+  function(ctx)
+    local pane = ctx.pane()
+    ctx.notify(("%s in %s"):format(pane.process or "?", pane.cwd or "?"))
+  end,
+  desc = "show the pane's program and folder",
+}
 
 -- Floats: named popups. Hiding one keeps its program running; toggling it
 -- back shows it exactly as it was. One is up at a time: showing another hides

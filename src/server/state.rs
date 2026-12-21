@@ -225,6 +225,8 @@ pub enum Mode {
     Scroll(ScrollState),
     Picker(PickerState),
     Prompt(PromptState),
+    /// The key menu (alt+?).
+    Help(super::help::HelpState),
 }
 
 pub use crate::config::Segment;

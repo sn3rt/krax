@@ -766,3 +766,67 @@ fn dragging_selects_and_copies_text_like_forn() {
     mouse(format!("\x1b[<1;{w};{y}M\x1b[<1;{w};{y}m"));
     k.wait_for("the word pasted", || prompt_shows("these"));
 }
+
+/// alt+? opens the key menu: the bindings in effect, a config's own `desc`
+/// among them. q closes it, and an Alt chord pressed in it still does its job.
+#[test]
+fn alt_question_mark_shows_the_keys_in_effect() {
+    let k = Krax::new("keys");
+    let dir = k.root.join("config").join("krax");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("init.lua"),
+        r#"local krax = require("krax")
+krax.keys["alt+y"] = { krax.action.float.toggle("scratch"), desc = "my-own-scratch" }
+krax.keys["alt+x"] = false
+"#,
+    )
+    .unwrap();
+    assert!(
+        k.run("inner", &["new", "-d", "-s", "work", "--", "/bin/sh"])
+            .status
+            .success()
+    );
+    let rt = k.root.join("rt");
+    let attach = format!(
+        "XDG_RUNTIME_DIR={} exec {BIN} -f -L inner attach -t work",
+        rt.display()
+    );
+    assert!(
+        k.run(
+            "outer",
+            &["new", "-d", "-s", "host", "--", "/bin/sh", "-c", &attach],
+        )
+        .status
+        .success()
+    );
+    k.wait_for("status bar", || {
+        k.screen("outer").lines().any(|l| l.starts_with(" work "))
+    });
+
+    assert!(k.run("outer", &["send", "\x1b?"]).status.success());
+    k.wait_for("key menu", || {
+        let s = k.screen("outer");
+        s.contains("─ keys ─") && s.contains("alt+h/j/k/l") && s.contains("focus pane")
+    });
+    let s = k.screen("outer");
+    assert!(!s.contains("close pane"), "alt+x was unbound:\n{s}");
+    // G jumps to the end, where floats, sessions and the rest are.
+    assert!(k.run("outer", &["send", "G"]).status.success());
+    k.wait_for("the end of the menu", || {
+        let s = k.screen("outer");
+        s.contains("my-own-scratch") && s.contains("alt+d") && s.contains("detach")
+    });
+
+    assert!(k.run("outer", &["send", "q"]).status.success());
+    k.wait_for("menu closed", || !k.screen("outer").contains("─ keys ─"));
+
+    // An Alt chord in the menu closes it and does what it always does.
+    assert!(k.run("outer", &["send", "\x1b?"]).status.success());
+    k.wait_for("key menu again", || k.screen("outer").contains("─ keys ─"));
+    assert!(k.run("outer", &["send", "\x1bf"]).status.success());
+    k.wait_for("scratch float", || {
+        let s = k.screen("outer");
+        s.contains("─ scratch") && !s.contains("─ keys ─")
+    });
+}

@@ -49,7 +49,9 @@ No prefix: Alt chords act directly, everything else goes to the focused pane.
 | alt+w | sessions & tabs picker | alt+shift+r | rename session |
 | alt+( / alt+) | previous / next session | alt+u | scroll / copy mode |
 | alt+g | lock (only alt+g works until pressed again) | alt+d | detach |
+| alt+? | key menu: every binding in effect | | |
 
+- **Key menu:** alt+? lists the keys krax actually uses: the defaults, with your config's changes applied (rebound keys show your binding, unbound ones are gone). `j`/`k` move, `enter` runs the highlighted key, `q` closes. Any Alt chord still does its job from inside it.
 - **Picker:** `j`/`k` move, `enter` switches, `n` new, `r` rename, `x` kill, `q` closes.
 - **Scroll mode:** `j`/`k` and `ctrl+d`/`u`/`f`/`b` move, `g`/`G` go to the top or bottom, `[`/`]` jump between prompts. Press `v` to mark, then `y` or `enter` to copy over OSC 52. `q` exits.
 - **Mouse:** click focuses or picks a tab, and the wheel scrolls. Drag to select text and copy it, as in forn: see [Selecting text](#selecting-text). If the program asked for the mouse, events go to it.
@@ -70,6 +72,7 @@ krax.floats.fex = { command = "fex", cwd = "pane", per_cwd = true, width = 90, h
 krax.keys["alt+y"] = krax.action.float.toggle("fex")
 krax.keys["alt+d"] = false                       -- unbind a default
 krax.keys["alt+p"] = function(ctx) ctx.notify(ctx.pane().cwd) end
+krax.keys["alt+o"] = { function(ctx) end, desc = "open project" }  -- named in the alt+? menu
 
 krax.status.right = function(ctx) return os.date(" %H:%M ") end
 krax.on.pane_exit(function(ev) end)              -- attach, detach, session_created, session_closed,
@@ -78,6 +81,7 @@ krax.on.pane_exit(function(ev) end)              -- attach, detach, session_crea
 
 - **Floats:** set `command` (a string or an argv list), `cwd` (`"pane"`, `"session"` or a path), `width` and `height` in percent, optional `x` and `y`, plus `title`, `per_cwd` (one instance per directory), `close_on_exit` and `animate`. Hiding a float keeps its program running. One float is up at a time: showing another hides the one that was up (the rain wipes it as it uncovers the new one). Ad-hoc floats from `krax float` open on top of it instead, so a picker a program opens keeps its parent in view.
 - **Float animations:** floats come and go in Matrix rain, like 0xin's windows. See [Float animations](#float-animations).
+- **Key descriptions:** the alt+? menu describes built-in actions itself. For your own, wrap the binding with a `desc`, as in neovim's keymaps: `{ fn, desc = "…" }` or `{ krax.action.float.toggle("fex"), desc = "files" }`. A function without one is listed by where it's defined (`function, init.lua:24`).
 - **Errors:**
   - `krax config check [path]` loads a config and reports problems.
   - A raise while loading the config is fatal and names file and line.
@@ -117,7 +121,8 @@ krax.animations = { colors = { "#bb9af7" } }             -- the rain (default: b
 
 Floats default to the pane colours, so a theme that sets only `active` and
 `inactive` looks as before. Setting `float` makes floats and the session
-picker stand apart from the panes.
+picker stand apart from the panes. The alt+? key menu uses the picker's
+colours, with its keys in the picker's border colour.
 
 ## Status bar
 

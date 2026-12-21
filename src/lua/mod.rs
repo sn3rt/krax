@@ -620,22 +620,55 @@ fn read_config(lua: &Lua, warnings: &mut Vec<String>) -> Result<Config, String> 
                     continue;
                 }
             };
+            // `{ <action or function>, desc = "…" }` names the binding in the
+            // key menu, as `desc` does in neovim's keymaps.
+            let (v, desc) = match v {
+                Value::Table(t) if t.contains_key("desc").unwrap_or(false) => {
+                    match t.get::<Value>("desc").map_err(lua_err)? {
+                        Value::String(d) => {
+                            // An action table may carry its own `desc` too.
+                            let inner = match t.get::<Value>(1).map_err(lua_err)? {
+                                Value::Nil if t.contains_key("__krax_action").unwrap_or(false) => {
+                                    Value::Table(t.clone())
+                                }
+                                inner => inner,
+                            };
+                            (inner, Some(d.to_string_lossy()))
+                        }
+                        other => {
+                            warnings.push(format!(
+                                "krax.keys[\"{spec}\"]: desc must be a string, got {}",
+                                other.type_name()
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                v => (v, None),
+            };
+            cfg.key_desc.remove(&chord);
             match v {
-                Value::Boolean(false) | Value::Nil => {
+                Value::Boolean(false) | Value::Nil if desc.is_none() => {
                     cfg.keys.remove(&chord);
                 }
                 Value::Function(f) => {
+                    let desc = desc.unwrap_or_else(|| defined_at(&f));
                     callbacks.push(f).map_err(lua_err)?;
                     cfg.keys.insert(chord, Binding::Lua(callbacks.raw_len()));
+                    cfg.key_desc.insert(chord, desc);
                 }
                 Value::Table(t) => match action_from_table(&t) {
                     Ok(a) => {
                         cfg.keys.insert(chord, Binding::Action(a));
+                        if let Some(d) = desc {
+                            cfg.key_desc.insert(chord, d);
+                        }
                     }
                     Err(e) => warnings.push(format!("krax.keys[\"{spec}\"]: {e}")),
                 },
                 other => warnings.push(format!(
-                    "krax.keys[\"{spec}\"]: expected an action, a function or false, got {}",
+                    "krax.keys[\"{spec}\"]: expected an action, a function or false{}, got {}",
+                    if desc.is_some() { " before desc" } else { "" },
                     other.type_name()
                 )),
             }
@@ -675,6 +708,23 @@ fn color_field(t: &Table, key: &str, warnings: &mut Vec<String>) -> Option<Color
             warnings.push(format!("bad color '{s}' for {key}"));
             None
         }
+    }
+}
+
+/// Where a function bound without a `desc` comes from, so the key menu can
+/// still point at it: `function, init.lua:29`.
+fn defined_at(f: &Function) -> String {
+    let info = f.info();
+    let file = info
+        .source
+        .as_deref()
+        .and_then(|s| s.strip_prefix('@'))
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .map(|n| n.to_string_lossy().into_owned());
+    match (file, info.line_defined) {
+        (Some(file), Some(line)) => format!("function, {file}:{line}"),
+        (Some(file), None) => format!("function, {file}"),
+        _ => "function".to_string(),
     }
 }
 
@@ -1736,6 +1786,49 @@ krax.picker = {
         assert_eq!(
             cfg.keys.get(&Chord::parse("alt+p").unwrap()),
             Some(&Binding::Lua(1))
+        );
+    }
+
+    /// `desc` names a binding in the key menu, as in neovim's keymaps; a
+    /// function without one is pointed at instead.
+    #[test]
+    fn a_binding_may_say_what_it_does() {
+        let (host, cfg) = host_with(
+            r#"local krax = require("krax")
+krax.keys["alt+p"] = { function(ctx) end, desc = "show pane info" }
+krax.keys["alt+y"] = { krax.action.float.toggle("fex"), desc = "files" }
+local z = krax.action.zoom()
+z.desc = "big"
+krax.keys["alt+z"] = z
+
+krax.keys["alt+o"] = function(ctx) end
+krax.keys["alt+b"] = { krax.action.zoom(), desc = 3 }
+"#,
+        )
+        .unwrap();
+        let c = |s: &str| Chord::parse(s).unwrap();
+        let desc = |s: &str| cfg.key_desc.get(&c(s)).map(String::as_str);
+        assert!(matches!(cfg.keys.get(&c("alt+p")), Some(Binding::Lua(_))));
+        assert_eq!(desc("alt+p"), Some("show pane info"));
+        assert_eq!(
+            cfg.keys.get(&c("alt+y")),
+            Some(&Binding::Action(Action::FloatToggle("fex".into())))
+        );
+        assert_eq!(desc("alt+y"), Some("files"));
+        assert_eq!(
+            cfg.keys.get(&c("alt+z")),
+            Some(&Binding::Action(Action::Zoom))
+        );
+        assert_eq!(desc("alt+z"), Some("big"));
+        assert_eq!(desc("alt+o"), Some("function, init.lua:8"));
+        assert_eq!(desc("alt+f"), None, "built-ins describe themselves");
+        assert!(!cfg.keys.contains_key(&c("alt+b")));
+        assert!(
+            host.warnings
+                .iter()
+                .any(|w| w.contains("krax.keys[\"alt+b\"]: desc must be a string")),
+            "{:?}",
+            host.warnings
         );
     }
 

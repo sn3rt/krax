@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use super::help::HelpState;
 use super::layout::{Axis, Dir, PaneId, neighbour};
 use super::state::{
     ClientId, FloatOp, Job, Loc, Mode, PickerEntry, PickerState, PromptKind, PromptState,
@@ -77,10 +78,7 @@ impl State {
         match mode {
             Mode::Normal => {
                 if let Some(b) = self.config.keys.get(&chord).cloned() {
-                    match b {
-                        Binding::Action(a) => self.do_action(cid, a),
-                        Binding::Lua(index) => self.jobs.push(Job::Key { client: cid, index }),
-                    }
+                    self.run_binding(cid, b);
                     return;
                 }
                 self.key_to_pane(cid, &ev);
@@ -96,7 +94,56 @@ impl State {
             Mode::Scroll(st) => self.scroll_key(cid, st, &ev, chord),
             Mode::Picker(p) => self.picker_key(cid, p, &ev),
             Mode::Prompt(p) => self.prompt_key(cid, p, &ev),
+            Mode::Help(h) => self.help_key(cid, h, &ev, chord),
         }
+    }
+
+    fn run_binding(&mut self, cid: ClientId, b: Binding) {
+        match b {
+            Binding::Action(a) => self.do_action(cid, a),
+            Binding::Lua(index) => self.jobs.push(Job::Key { client: cid, index }),
+        }
+    }
+
+    /// The key menu: j/k (or the arrows) move, enter runs the highlighted
+    /// binding, q or esc closes. An Alt chord does what it always does, so
+    /// the menu never stands in the way; alt+? again closes it.
+    fn help_key(&mut self, cid: ClientId, mut h: HelpState, ev: &KeyEvent, chord: Chord) {
+        if ev.mods.alt() {
+            if let Some(b) = self.config.keys.get(&chord).cloned() {
+                self.set_mode(cid, Mode::Normal);
+                if b != Binding::Action(Action::Help) {
+                    self.run_binding(cid, b);
+                }
+            }
+            return;
+        }
+        let ctrl = ev.mods.ctrl();
+        match ev.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.set_mode(cid, Mode::Normal);
+                return;
+            }
+            KeyCode::Enter => {
+                if let Some(b) = h.selected_run().cloned() {
+                    self.set_mode(cid, Mode::Normal);
+                    self.run_binding(cid, b);
+                    return;
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => h.step(1),
+            KeyCode::Char('n') if ctrl => h.step(1),
+            KeyCode::Char('k') | KeyCode::Up => h.step(-1),
+            KeyCode::Char('p') if ctrl => h.step(-1),
+            KeyCode::Char('d') if ctrl => h.step(10),
+            KeyCode::PageDown => h.step(10),
+            KeyCode::Char('u') if ctrl => h.step(-10),
+            KeyCode::PageUp => h.step(-10),
+            KeyCode::Char('g') | KeyCode::Home => h.first(),
+            KeyCode::Char('G') | KeyCode::End => h.last(),
+            _ => {}
+        }
+        self.set_mode(cid, Mode::Help(h));
     }
 
     fn set_mode(&mut self, cid: ClientId, mode: Mode) {
@@ -312,6 +359,11 @@ impl State {
             }
             Action::Reload => {
                 self.jobs.push(Job::Reload { client: Some(cid) });
+                Ok(())
+            }
+            Action::Help => {
+                let h = HelpState::new(&self.config.keys, &self.config.key_desc);
+                self.set_mode(cid, Mode::Help(h));
                 Ok(())
             }
             Action::Send(text) => {
@@ -874,7 +926,7 @@ impl State {
         let Some(c) = self.clients.get(&cid) else {
             return;
         };
-        if matches!(c.mode, Mode::Picker(_) | Mode::Prompt(_)) {
+        if matches!(c.mode, Mode::Picker(_) | Mode::Prompt(_) | Mode::Help(_)) {
             return;
         }
         let sid = c.session;

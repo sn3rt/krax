@@ -12,6 +12,7 @@ use compact_str::CompactString;
 use serde_json::json;
 
 use super::grid::{Cell, Color, CursorShape, CursorState, Grid, Style, attr};
+use super::help::{HelpEntry, HelpState};
 use super::layout::{Axis, Rect, Sep};
 use super::state::{
     Client, ClientId, Float, Ghost, Job, Mode, PickerEntry, Segment, Session, SessionId, State,
@@ -21,6 +22,7 @@ use crate::config::{
     Animations, SelectionConfig, StatusConfig, StatusItem, StatusPreset, StatusWidget,
 };
 use crate::proto::{AttachTarget, Hello, ServerMsg};
+use unicode_width::UnicodeWidthStr;
 
 const MESSAGE_TTL: Duration = Duration::from_secs(3);
 
@@ -410,6 +412,10 @@ impl State {
             self.draw_picker(&mut grid, p, c.session);
             hide_cursor = true;
         }
+        if let Mode::Help(h) = &c.mode {
+            self.draw_help(&mut grid, h);
+            hide_cursor = true;
+        }
         if !status_on && let Mode::Prompt(p) = &c.mode {
             // No status bar: show the prompt on the last row.
             let text = format!(" {}: {}", p.label, p.input);
@@ -723,6 +729,7 @@ impl State {
                     Mode::Locked => Some(" LOCKED "),
                     Mode::Scroll(_) => Some(" SCROLL "),
                     Mode::Picker(_) => Some(" SESSIONS "),
+                    Mode::Help(_) => Some(" KEYS "),
                     _ => None,
                 };
                 match badge {
@@ -888,6 +895,109 @@ impl State {
         }
         let hint = " enter switch · n new · r rename · x kill · q close ";
         grid.put_str(x + 1, y + h - 2, hint, pc.hint_style, x + 1 + inner_w);
+    }
+}
+
+impl State {
+    /// The key menu: a box like the picker's (same colours, `krax.picker`),
+    /// keys in the border's colour, what they do beside them.
+    fn draw_help(&self, grid: &mut Grid, h: &HelpState) {
+        let cols = grid.cols;
+        let rows = grid.rows;
+        let width = |s: &str| UnicodeWidthStr::width(s) as u16;
+        let keys_w = h
+            .entries
+            .iter()
+            .map(|e| match e {
+                HelpEntry::Key { keys, .. } => width(keys),
+                HelpEntry::Heading(t) => width(t).saturating_sub(2),
+            })
+            .max()
+            .unwrap_or(0);
+        let desc_w = h
+            .entries
+            .iter()
+            .map(|e| match e {
+                HelpEntry::Key { desc, .. } => width(desc),
+                HelpEntry::Heading(_) => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        let hint = " enter run · j/k move · q close ";
+        // Borders, a space either side, two columns apart.
+        let want = (2 + 2 + keys_w + 3 + desc_w + 1).max(width(hint) + 2);
+        let w = want.min(cols.saturating_sub(4)).max(20.min(cols));
+        let list_h = (h.entries.len() as u16).min(rows.saturating_sub(6)).max(1);
+        let bh = list_h + 3;
+        let x = (cols.saturating_sub(w)) / 2;
+        let y = (rows.saturating_sub(bh)) / 2;
+        let pc = &self.config.picker;
+        let accent = pc.border.unwrap_or(self.config.border.float_color(true));
+        draw_box(
+            grid,
+            Rect::new(x, y, w, bh),
+            0,
+            Style::fg(accent),
+            " keys ",
+            true,
+        );
+        let inner_w = w.saturating_sub(2);
+        grid.fill(
+            x + 1,
+            y + 1,
+            inner_w,
+            bh.saturating_sub(2),
+            &Cell::default(),
+        );
+        let right = x + 1 + inner_w;
+
+        // Keep the highlight in view, with its heading when it is near the top.
+        let first = (h.selected as u16).saturating_sub(list_h.saturating_sub(1)) as usize;
+        for (row, (i, entry)) in h
+            .entries
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(list_h as usize)
+            .enumerate()
+        {
+            let yy = y + 1 + row as u16;
+            match entry {
+                HelpEntry::Heading(t) => {
+                    grid.put_str(x + 2, yy, t, pc.session_style, right);
+                }
+                HelpEntry::Key { keys, desc, .. } => {
+                    let mut key_style = Style::fg(accent);
+                    let mut desc_style = pc.tab_style;
+                    if i == h.selected {
+                        let sel = pc.selected_style.unwrap_or_else(|| {
+                            let mut s = pc.tab_style;
+                            s.attrs |= attr::INVERSE;
+                            s
+                        });
+                        grid.fill(x + 1, yy, inner_w, 1, &Cell::blank(sel));
+                        key_style = sel;
+                        desc_style = sel;
+                    }
+                    grid.put_str(x + 3, yy, keys, key_style, right);
+                    grid.put_str(x + 3 + keys_w + 3, yy, desc, desc_style, right);
+                }
+            }
+        }
+        grid.put_str(x + 1, y + bh - 2, hint, pc.hint_style, right);
+        // Where the highlight is, when the list runs past the box.
+        if h.entries.len() > list_h as usize {
+            let keys = h
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e, HelpEntry::Key { .. }));
+            let total = keys.clone().count();
+            let at = keys.take_while(|(i, _)| *i <= h.selected).count();
+            let pos = format!("{at}/{total} ");
+            let px = right.saturating_sub(width(&pos));
+            grid.put_str(px, y + bh - 2, &pos, pc.hint_style, right);
+        }
     }
 }
 

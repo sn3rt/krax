@@ -221,40 +221,51 @@ fn parse_key_name(name: &str) -> Option<KeyCode> {
     Some(code)
 }
 
+impl Chord {
+    /// The modifiers as written before the key: `"alt+shift+"`, or `""`.
+    pub fn mods_label(&self) -> String {
+        let mut s = String::new();
+        for (on, name) in [
+            (self.mods.ctrl(), "ctrl+"),
+            (self.mods.alt(), "alt+"),
+            (self.mods.shift(), "shift+"),
+            (self.mods.sup(), "super+"),
+        ] {
+            if on {
+                s.push_str(name);
+            }
+        }
+        s
+    }
+
+    /// The key without its modifiers: `"h"`, `"left"`, `"f5"`.
+    pub fn key_label(&self) -> String {
+        match self.code {
+            KeyCode::Char(' ') => "space".into(),
+            KeyCode::Char('+') => "plus".into(),
+            KeyCode::Char(c) => c.to_string(),
+            KeyCode::Enter => "enter".into(),
+            KeyCode::Tab => "tab".into(),
+            KeyCode::Backspace => "backspace".into(),
+            KeyCode::Esc => "esc".into(),
+            KeyCode::Left => "left".into(),
+            KeyCode::Right => "right".into(),
+            KeyCode::Up => "up".into(),
+            KeyCode::Down => "down".into(),
+            KeyCode::Home => "home".into(),
+            KeyCode::End => "end".into(),
+            KeyCode::PageUp => "pageup".into(),
+            KeyCode::PageDown => "pagedown".into(),
+            KeyCode::Insert => "insert".into(),
+            KeyCode::Delete => "delete".into(),
+            KeyCode::F(n) => format!("f{n}"),
+        }
+    }
+}
+
 impl fmt::Display for Chord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.mods.ctrl() {
-            f.write_str("ctrl+")?;
-        }
-        if self.mods.alt() {
-            f.write_str("alt+")?;
-        }
-        if self.mods.shift() {
-            f.write_str("shift+")?;
-        }
-        if self.mods.sup() {
-            f.write_str("super+")?;
-        }
-        match self.code {
-            KeyCode::Char(' ') => f.write_str("space"),
-            KeyCode::Char('+') => f.write_str("plus"),
-            KeyCode::Char(c) => write!(f, "{c}"),
-            KeyCode::Enter => f.write_str("enter"),
-            KeyCode::Tab => f.write_str("tab"),
-            KeyCode::Backspace => f.write_str("backspace"),
-            KeyCode::Esc => f.write_str("esc"),
-            KeyCode::Left => f.write_str("left"),
-            KeyCode::Right => f.write_str("right"),
-            KeyCode::Up => f.write_str("up"),
-            KeyCode::Down => f.write_str("down"),
-            KeyCode::Home => f.write_str("home"),
-            KeyCode::End => f.write_str("end"),
-            KeyCode::PageUp => f.write_str("pageup"),
-            KeyCode::PageDown => f.write_str("pagedown"),
-            KeyCode::Insert => f.write_str("insert"),
-            KeyCode::Delete => f.write_str("delete"),
-            KeyCode::F(n) => write!(f, "f{n}"),
-        }
+        write!(f, "{}{}", self.mods_label(), self.key_label())
     }
 }
 

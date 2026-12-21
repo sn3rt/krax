@@ -6,6 +6,7 @@ pub mod api;
 pub mod color;
 pub mod dissolve;
 pub mod grid;
+pub mod help;
 pub mod images;
 pub mod input;
 pub mod layout;

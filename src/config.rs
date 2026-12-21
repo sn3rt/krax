@@ -45,6 +45,8 @@ pub enum Action {
     Scroll,
     Reload,
     Send(String),
+    /// The key menu: every binding in effect, to read or run.
+    Help,
 }
 
 impl Action {
@@ -79,6 +81,7 @@ impl Action {
             Action::Scroll => "scroll",
             Action::Reload => "reload",
             Action::Send(_) => "send",
+            Action::Help => "help",
         }
     }
 
@@ -129,6 +132,7 @@ impl Action {
             "copy" => Action::Copy,
             "reload" => Action::Reload,
             "send" => Action::Send(arg.ok_or("send needs text")?.to_string()),
+            "help" => Action::Help,
             other => return Err(format!("unknown action '{other}'")),
         })
     }
@@ -606,6 +610,10 @@ pub struct Config {
     pub status: StatusConfig,
     pub picker: PickerConfig,
     pub keys: HashMap<Chord, Binding>,
+    /// What a binding does, in words, for the key menu: a config's `desc`,
+    /// or where a Lua function is defined. Built-in actions describe
+    /// themselves when they have none.
+    pub key_desc: HashMap<Chord, String>,
     pub floats: BTreeMap<String, FloatSpec>,
 }
 
@@ -623,6 +631,7 @@ impl Default for Config {
             status: StatusConfig::default(),
             picker: PickerConfig::default(),
             keys: default_keys(),
+            key_desc: HashMap::new(),
             floats: default_floats(),
         }
     }
@@ -701,6 +710,7 @@ pub fn default_keys() -> HashMap<Chord, Binding> {
     bind(&mut m, "alt+u", Scroll);
     bind(&mut m, "alt+g", Lock);
     bind(&mut m, "alt+d", Detach);
+    bind(&mut m, "alt+?", Help);
     m
 }
 
@@ -738,6 +748,7 @@ mod tests {
         );
         assert_eq!(get("alt+d"), Some(Binding::Action(Action::Detach)));
         assert_eq!(get("alt+q"), None, "detach moved to alt+d");
+        assert_eq!(get("alt+?"), Some(Binding::Action(Action::Help)));
         assert_eq!(get("alt+3"), Some(Binding::Action(Action::TabSelect(3))));
     }
 
