@@ -32,6 +32,8 @@ pub struct Pane {
     pub process: String,
     /// Exit code once the child has gone (for floats that stay open).
     pub exited: Option<i32>,
+    /// When the PTY closed, while the child's exit status is still to come.
+    pub hung_up: Option<Instant>,
 }
 
 impl Pane {
@@ -602,6 +604,7 @@ impl State {
                 osc_cwd: None,
                 process,
                 exited: None,
+                hung_up: None,
             },
         );
         Ok(id)
@@ -718,6 +721,7 @@ impl State {
                 if keep_open {
                     if let Some(p) = self.panes.get_mut(&id) {
                         p.exited = Some(code);
+                        p.hung_up = None;
                         p.pty.mark_reaped();
                     }
                     self.dirty = true;

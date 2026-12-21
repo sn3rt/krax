@@ -1722,13 +1722,13 @@ krax.picker = {
         let (_, cfg) = host_with(
             r#"
             local krax = require("krax")
-            krax.keys["alt+q"] = false
+            krax.keys["alt+d"] = false
             krax.keys["alt+H"] = krax.action.focus("right")
             krax.keys["alt+p"] = function(ctx) end
             "#,
         )
         .unwrap();
-        assert!(!cfg.keys.contains_key(&Chord::parse("alt+q").unwrap()));
+        assert!(!cfg.keys.contains_key(&Chord::parse("alt+d").unwrap()));
         assert_eq!(
             cfg.keys.get(&Chord::parse("alt+shift+h").unwrap()),
             Some(&Binding::Action(Action::Focus(Dir::Right)))

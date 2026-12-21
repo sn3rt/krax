@@ -47,6 +47,10 @@ const API_IDLE: Duration = Duration::from_secs(5);
 /// Stop rendering for a client whose unsent output exceeds this.
 const BACKLOG_LIMIT: usize = 8 * 1024 * 1024;
 const STATUS_EVAL: Duration = Duration::from_millis(250);
+/// How long a pane whose PTY closed waits for its program's exit status
+/// before it is taken as exited cleanly (a program that closed its terminal
+/// but lives on).
+const HANGUP_GRACE: Duration = Duration::from_secs(2);
 
 pub struct ServerOptions {
     pub name: String,
@@ -269,6 +273,7 @@ impl Server {
                     Slot::Pane(id) => self.pane_ready(id, pfd.revents),
                 }
             }
+            self.reap_hung_up();
             self.run_jobs();
             self.deliver();
             if !pending_warnings.is_empty() && !self.state.borrow().clients.is_empty() {
@@ -341,7 +346,8 @@ impl Server {
         }
         let st = self.state.borrow();
         for (id, p) in &st.panes {
-            if p.exited.is_some() {
+            // A closed PTY polls as hung up forever: don't spin on it.
+            if p.exited.is_some() || p.hung_up.is_some() {
                 continue;
             }
             let mut ev = libc::POLLIN;
@@ -363,6 +369,15 @@ impl Server {
         }
         if st.animating() {
             t = t.min(ANIM_FRAME.saturating_sub(self.last_render.elapsed()));
+        }
+        if let Some(left) = st
+            .panes
+            .values()
+            .filter_map(|p| p.hung_up)
+            .map(|at| HANGUP_GRACE.saturating_sub(at.elapsed()))
+            .min()
+        {
+            t = t.min(left);
         }
         // Wake for message expiry and API idle checks.
         t.as_millis().min(1000) as i32
@@ -472,28 +487,42 @@ impl Server {
             let _ = p.pty.flush();
         }
         if revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 && !self.read_pane(id) {
-            // The PTY closed: the program and everything it started are gone.
+            // The PTY closed: the program is on its way out. But the kernel
+            // closes a process's files before it can be reaped, so its exit
+            // status may not be there yet. Then stop polling the dead PTY and
+            // let SIGCHLD bring the real code (`reap`), rather than report 0
+            // and lose it, which is what `float --wait` passes on.
             let mut st = self.state.borrow_mut();
+            let Some(p) = st.panes.get_mut(&id) else {
+                return;
+            };
+            match p.pty.try_wait() {
+                Some(code) => st.pane_exited(id, code),
+                None => {
+                    p.hung_up.get_or_insert_with(Instant::now);
+                }
+            }
+        }
+    }
+
+    /// Panes whose PTY closed but whose program never showed up in `reap`
+    /// within `HANGUP_GRACE`: it closed its terminal and lives on, so the pane
+    /// goes as if it had exited cleanly (dropping it hangs the program up).
+    fn reap_hung_up(&mut self) {
+        let mut st = self.state.borrow_mut();
+        let due: Vec<PaneId> = st
+            .panes
+            .iter()
+            .filter(|(_, p)| p.hung_up.is_some_and(|t| t.elapsed() >= HANGUP_GRACE))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
             let code = st
                 .panes
-                .get(&id)
-                .map(|p| p.pty.pid())
-                .filter(|pid| *pid > 0)
-                .map(|pid| {
-                    let mut status = 0;
-                    let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-                    if r == pid && libc::WIFEXITED(status) {
-                        libc::WEXITSTATUS(status)
-                    } else if r == pid && libc::WIFSIGNALED(status) {
-                        128 + libc::WTERMSIG(status)
-                    } else {
-                        0
-                    }
-                });
-            if let Some(p) = st.panes.get_mut(&id) {
-                p.pty.mark_reaped();
-            }
-            st.pane_exited(id, code.unwrap_or(0));
+                .get_mut(&id)
+                .and_then(|p| p.pty.try_wait())
+                .unwrap_or(0);
+            st.pane_exited(id, code);
         }
     }
 

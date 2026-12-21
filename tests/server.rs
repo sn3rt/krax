@@ -363,8 +363,8 @@ fn an_attached_client_renders_splits_and_detaches() {
     assert!(k.run("outer", &["send", "\x1bf"]).status.success());
     k.wait_for("float hidden", || !k.screen("outer").contains("╭─ scratch"));
 
-    // alt+q detaches; the session keeps running.
-    assert!(k.run("outer", &["send", "\x1bq"]).status.success());
+    // alt+d detaches; the session keeps running.
+    assert!(k.run("outer", &["send", "\x1bd"]).status.success());
     k.wait_for("detach", || {
         k.result("inner", "sessions", &[])[0]["attached"] == json!(0)
     });

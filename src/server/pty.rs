@@ -239,6 +239,27 @@ impl Pty {
     pub fn mark_reaped(&mut self) {
         self.child_pid = 0;
     }
+
+    /// The child's exit code if it has exited (reaping it), `None` while it
+    /// still runs. A child that is already gone, reaped elsewhere or never
+    /// started, reads as 0.
+    pub fn try_wait(&mut self) -> Option<i32> {
+        if self.child_pid <= 0 {
+            return Some(0);
+        }
+        let mut status = 0;
+        let r = unsafe { libc::waitpid(self.child_pid, &mut status, libc::WNOHANG) };
+        if r == 0 {
+            return None;
+        }
+        let code = if r == self.child_pid {
+            exit_code(status).unwrap_or(0)
+        } else {
+            0
+        };
+        self.child_pid = 0;
+        Some(code)
+    }
 }
 
 impl Drop for Pty {
@@ -309,16 +330,23 @@ pub fn reap_children() -> Vec<(libc::pid_t, i32)> {
         if pid <= 0 {
             break;
         }
-        let code = if libc::WIFEXITED(status) {
-            libc::WEXITSTATUS(status)
-        } else if libc::WIFSIGNALED(status) {
-            128 + libc::WTERMSIG(status)
-        } else {
-            continue;
-        };
-        out.push((pid, code));
+        if let Some(code) = exit_code(status) {
+            out.push((pid, code));
+        }
     }
     out
+}
+
+/// A `waitpid` status as a shell would report it: the exit code, or 128 plus
+/// the signal that killed it.
+fn exit_code(status: libc::c_int) -> Option<i32> {
+    if libc::WIFEXITED(status) {
+        Some(libc::WEXITSTATUS(status))
+    } else if libc::WIFSIGNALED(status) {
+        Some(128 + libc::WTERMSIG(status))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -350,5 +378,33 @@ mod tests {
         }
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("hello-krax"), "got {text:?}");
+    }
+
+    /// The PTY closing is not the exit status being ready: `try_wait` says
+    /// "not yet" rather than make up a 0, and then gives the real code.
+    #[test]
+    fn try_wait_gives_the_real_exit_code_not_a_guess() {
+        let spec = SpawnSpec {
+            argv: vec!["/bin/sh".into(), "-c".into(), "exit 7".into()],
+            cwd: None,
+            env: vec![],
+        };
+        let mut pty = Pty::spawn(&spec, 80, 24, DEFAULT_CELL).unwrap();
+        let mut buf = [0u8; 256];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let code = loop {
+            assert!(Instant::now() < deadline, "no exit status");
+            // Drain to EOF first, as the server does, then ask.
+            if matches!(pty.read(&mut buf), Ok(n) if n > 0) {
+                continue;
+            }
+            match pty.try_wait() {
+                Some(code) => break code,
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        assert_eq!(code, 7);
+        assert_eq!(pty.pid(), 0, "reaped, so dropping it signals nothing");
+        assert_eq!(pty.try_wait(), Some(0), "already gone reads as 0");
     }
 }

@@ -700,7 +700,7 @@ pub fn default_keys() -> HashMap<Chord, Binding> {
     bind(&mut m, "alt+)", SessionNext);
     bind(&mut m, "alt+u", Scroll);
     bind(&mut m, "alt+g", Lock);
-    bind(&mut m, "alt+q", Detach);
+    bind(&mut m, "alt+d", Detach);
     m
 }
 
@@ -736,7 +736,8 @@ mod tests {
             get("alt+f"),
             Some(Binding::Action(Action::FloatToggle("scratch".into())))
         );
-        assert_eq!(get("alt+q"), Some(Binding::Action(Action::Detach)));
+        assert_eq!(get("alt+d"), Some(Binding::Action(Action::Detach)));
+        assert_eq!(get("alt+q"), None, "detach moved to alt+d");
         assert_eq!(get("alt+3"), Some(Binding::Action(Action::TabSelect(3))));
     }
 

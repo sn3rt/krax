@@ -48,7 +48,7 @@ No prefix: Alt chords act directly, everything else goes to the focused pane.
 | alt+f | toggle the scratch float | alt+shift+f | hide all floats |
 | alt+w | sessions & tabs picker | alt+shift+r | rename session |
 | alt+( / alt+) | previous / next session | alt+u | scroll / copy mode |
-| alt+g | lock (only alt+g works until pressed again) | alt+q | detach |
+| alt+g | lock (only alt+g works until pressed again) | alt+d | detach |
 
 - **Picker:** `j`/`k` move, `enter` switches, `n` new, `r` rename, `x` kill, `q` closes.
 - **Scroll mode:** `j`/`k` and `ctrl+d`/`u`/`f`/`b` move, `g`/`G` go to the top or bottom, `[`/`]` jump between prompts. Press `v` to mark, then `y` or `enter` to copy over OSC 52. `q` exits.
@@ -68,7 +68,7 @@ krax.border = { active = "#7aa2f7", inactive = "#414868", float = "#bb9af7" }
 
 krax.floats.fex = { command = "fex", cwd = "pane", per_cwd = true, width = 90, height = 85 }
 krax.keys["alt+y"] = krax.action.float.toggle("fex")
-krax.keys["alt+q"] = false                       -- unbind a default
+krax.keys["alt+d"] = false                       -- unbind a default
 krax.keys["alt+p"] = function(ctx) ctx.notify(ctx.pane().cwd) end
 
 krax.status.right = function(ctx) return os.date(" %H:%M ") end
