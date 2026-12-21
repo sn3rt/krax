@@ -212,6 +212,98 @@ fn sessions_are_listed_renamed_and_killed() {
     });
 }
 
+/// Typing `exit` in a session's last shell ends the session and the client
+/// leaves krax with it; it is not handed some other session that happens to
+/// be running. That other session keeps running, unattached.
+#[test]
+fn exiting_the_last_shell_leaves_krax_instead_of_switching() {
+    let k = Krax::new("exit");
+    for s in ["other", "work"] {
+        assert!(
+            k.run("inner", &["new", "-d", "-s", s, "--", "/bin/sh"])
+                .status
+                .success()
+        );
+    }
+    let rt = k.root.join("rt");
+    // No `exec`: the outer shell outlives the client, so its last words and
+    // the marker after it stay on the outer screen.
+    let attach = format!(
+        "XDG_RUNTIME_DIR={} {BIN} -f -L inner attach -t work; echo client-left; sleep 30",
+        rt.display()
+    );
+    assert!(
+        k.run(
+            "outer",
+            &["new", "-d", "-s", "host", "--", "/bin/sh", "-c", &attach],
+        )
+        .status
+        .success()
+    );
+    k.wait_for("status bar", || {
+        k.screen("outer").lines().any(|l| l.starts_with(" work "))
+    });
+
+    assert!(k.run("outer", &["send", "exit\r"]).status.success());
+    k.wait_for("client left", || {
+        let s = k.screen("outer");
+        s.contains("[exited from session work]") && s.contains("client-left")
+    });
+    let sessions = k.result("inner", "sessions", &[]);
+    let sessions = sessions.as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0]["name"], json!("other"));
+    assert_eq!(sessions[0]["attached"], json!(0));
+}
+
+/// Killing your own session from the picker is the exception: you were
+/// choosing a session, so you stay in krax, on another one, still picking.
+#[test]
+fn killing_your_own_session_in_the_picker_keeps_you_picking() {
+    let k = Krax::new("pickkill");
+    for s in ["other", "work"] {
+        assert!(
+            k.run("inner", &["new", "-d", "-s", s, "--", "/bin/sh"])
+                .status
+                .success()
+        );
+    }
+    let rt = k.root.join("rt");
+    let attach = format!(
+        "XDG_RUNTIME_DIR={} exec {BIN} -f -L inner attach -t work",
+        rt.display()
+    );
+    assert!(
+        k.run(
+            "outer",
+            &["new", "-d", "-s", "host", "--", "/bin/sh", "-c", &attach],
+        )
+        .status
+        .success()
+    );
+    k.wait_for("status bar", || {
+        k.screen("outer").lines().any(|l| l.starts_with(" work "))
+    });
+
+    // alt+w opens the picker on the current session; x asks, y kills it.
+    // Each key waits for the screen it is meant for.
+    assert!(!k.screen("outer").contains("other"));
+    assert!(k.run("outer", &["send", "\x1bw"]).status.success());
+    k.wait_for("picker", || k.screen("outer").contains("other"));
+    assert!(k.run("outer", &["send", "x"]).status.success());
+    k.wait_for("kill question", || {
+        k.screen("outer").contains("kill session 'work'?")
+    });
+    assert!(k.run("outer", &["send", "y"]).status.success());
+
+    k.wait_for("moved to other", || {
+        let s = k.result("inner", "sessions", &[]);
+        let s = s.as_array().unwrap();
+        s.len() == 1 && s[0]["name"] == json!("other") && s[0]["attached"] == json!(1)
+    });
+    assert!(!k.screen("outer").contains("[exited from session"));
+}
+
 /// Run a real attached client inside a pane of a second krax server: the
 /// outer pane's screen is exactly what the client drew, so this checks the
 /// client, the attach protocol, the compositor and the diff renderer.

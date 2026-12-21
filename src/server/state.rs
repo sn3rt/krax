@@ -802,7 +802,9 @@ impl State {
         self.dirty = true;
     }
 
-    /// Remove a session and everything in it; move its clients elsewhere.
+    /// Remove a session and everything in it. Its clients leave krax rather
+    /// than land in some other session: closing the last shell means "I'm
+    /// done", the way it does in a plain terminal.
     pub fn remove_session(&mut self, sid: SessionId) {
         let Some(i) = self.sessions.iter().position(|s| s.id == sid) else {
             return;
@@ -824,21 +826,15 @@ impl State {
             name: "session_closed",
             payload: json!({ "session": s.name }),
         });
-        let next = self.recent_session(None);
         for cid in self.clients_of(sid) {
-            match next {
-                Some(n) => self.switch_client(cid, n),
-                None => {
-                    let conn = self.clients[&cid].conn;
-                    self.outbox.push((
-                        conn,
-                        ServerMsg::Exit {
-                            message: format!("[exited from session {}]", s.name),
-                            code: 0,
-                        },
-                    ));
-                    self.clients.remove(&cid);
-                }
+            if let Some(c) = self.clients.remove(&cid) {
+                self.outbox.push((
+                    c.conn,
+                    ServerMsg::Exit {
+                        message: format!("[exited from session {}]", s.name),
+                        code: 0,
+                    },
+                ));
             }
         }
         self.dirty = true;

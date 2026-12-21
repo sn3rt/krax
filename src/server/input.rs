@@ -760,6 +760,12 @@ impl State {
         };
         if let PromptKind::KillSession(sid) = p.kind {
             if matches!(ev.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                // Killing your own session from the picker means you're still
+                // choosing one: step to another first rather than leave krax.
+                let own = self.clients.get(&cid).map(|c| c.session) == Some(sid);
+                if own && let Some(next) = self.recent_session(Some(sid)) {
+                    self.switch_client(cid, next);
+                }
                 self.remove_session(sid);
                 if self.clients.contains_key(&cid) {
                     done(self, p.back_to_picker);
