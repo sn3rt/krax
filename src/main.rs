@@ -7,6 +7,7 @@ mod lua;
 mod paths;
 mod proto;
 mod server;
+mod text;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -152,7 +153,7 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
-            eprintln!("krax: {e:#}");
+            eprintln!("krax: {}", text::printable(&format!("{e:#}")));
             ExitCode::FAILURE
         }
     }
@@ -276,7 +277,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 let attached = s["attached"].as_u64().unwrap_or(0);
                 println!(
                     "{}: {} tab{}{}{}  {}",
-                    s["name"].as_str().unwrap_or("?"),
+                    text::printable(s["name"].as_str().unwrap_or("?")),
                     s["tabs"],
                     if s["tabs"].as_u64() == Some(1) {
                         ""
@@ -292,7 +293,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                     } else {
                         String::new()
                     },
-                    s["cwd"].as_str().unwrap_or(""),
+                    text::printable(s["cwd"].as_str().unwrap_or("")),
                 );
             }
             Ok(0)
@@ -409,7 +410,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                     }
                 }
                 Err(e) => {
-                    eprintln!("{e}");
+                    eprintln!("{}", text::printable(&e));
                     Ok(1)
                 }
             }

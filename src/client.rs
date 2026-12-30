@@ -369,7 +369,7 @@ pub fn attach(server: &str, target: AttachTarget, spawn: &SpawnOpts) -> anyhow::
     let mouse = match proto::decode_msg::<ServerMsg>(&first).map_err(anyhow::Error::msg)? {
         ServerMsg::Attached { mouse, .. } => mouse,
         ServerMsg::Exit { message, code } => {
-            eprintln!("{message}");
+            eprintln!("{}", crate::text::printable(&message));
             return Ok(code);
         }
         _ => bail!("unexpected first message from server"),
@@ -421,7 +421,7 @@ pub fn attach(server: &str, target: AttachTarget, spawn: &SpawnOpts) -> anyhow::
 
     let (message, code) = output.join().unwrap_or(("[client crashed]".into(), 1));
     restore_terminal();
-    println!("{message}");
+    println!("{}", crate::text::printable(&message));
     Ok(code)
 }
 

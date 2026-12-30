@@ -1149,3 +1149,18 @@ fn per_git_floats_belong_to_the_repository() {
         Some(2)
     );
 }
+
+/// Folder names are not trusted: `krax ls` prints them without their escapes.
+#[test]
+fn a_folder_name_cannot_send_escapes_through_ls() {
+    let k = Krax::new("lsname");
+    let dir = k.root.join("x\x1b]52;c;QQ==\x07y");
+    std::fs::create_dir_all(&dir).unwrap();
+    let new = ["new", "-d", "-s", "work", "-c", dir.to_str().unwrap()];
+    assert!(k.run("main", &new).status.success());
+    let ls = String::from_utf8(k.run("main", &["ls"]).stdout).unwrap();
+    assert!(
+        ls.contains("]52;c;QQ==") && !ls.contains(['\x1b', '\x07']),
+        "{ls:?}"
+    );
+}

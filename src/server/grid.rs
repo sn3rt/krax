@@ -156,9 +156,16 @@ impl Grid {
     }
 
     /// Place one cell, repairing any wide character it overlaps.
-    pub fn set(&mut self, x: u16, y: u16, cell: Cell) {
+    ///
+    /// Everything shown comes through here, names of files and processes
+    /// included, and `diff` sends it to the terminal as it is. So this is
+    /// where control characters stop.
+    pub fn set(&mut self, x: u16, y: u16, mut cell: Cell) {
         if x >= self.cols || y >= self.rows {
             return;
+        }
+        if cell.text.chars().any(char::is_control) {
+            cell.text = CompactString::const_new(crate::text::REPLACEMENT);
         }
         // Overwriting the tail of a wide char: blank its head.
         let i = self.idx(x, y);
@@ -479,6 +486,25 @@ mod tests {
             shape: CursorShape::Block,
             blink: false,
         }
+    }
+
+    #[test]
+    fn control_characters_never_reach_the_terminal() {
+        let mut g = Grid::new(40, 1);
+        let name = "x\x1b]52;c;QQ==\x07y\u{9b}31mz\x7f";
+        g.put_str(0, 0, name, Style::default(), 40);
+        let mut out = Vec::new();
+        diff(
+            Some(&Grid::new(40, 1)),
+            &g,
+            cursor(),
+            Some(cursor()),
+            &mut out,
+        );
+        let s = String::from_utf8(out).unwrap();
+        assert!(!s.contains("\x1b]"), "{s:?}");
+        assert!(!s.contains(['\x07', '\u{9b}', '\x7f']), "{s:?}");
+        assert!(s.contains("52;c;QQ=="), "the rest is shown: {s:?}");
     }
 
     #[test]

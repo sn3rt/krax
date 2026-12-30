@@ -508,7 +508,7 @@ impl State {
         let mut out = std::mem::take(&mut c.passthrough);
         if c.title != title {
             out.extend_from_slice(
-                format!("\x1b]2;{}\x07", title.replace(['\x07', '\x1b'], "")).as_bytes(),
+                format!("\x1b]2;{}\x07", title.replace(char::is_control, "")).as_bytes(),
             );
             c.title = title;
         }
