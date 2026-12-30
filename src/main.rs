@@ -41,6 +41,9 @@ struct Cli {
     /// Attach even from inside a krax pane.
     #[arg(short = 'f', long, global = true)]
     force: bool,
+    /// Open this folder: attach to its session, or start one there
+    /// (default: the current folder).
+    path: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -172,6 +175,21 @@ fn nesting_guard(force: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The folder in `krax <folder>`. A mistyped command ends up here too.
+fn folder(p: &std::path::Path) -> anyhow::Result<PathBuf> {
+    match p.canonicalize() {
+        Ok(dir) if dir.is_dir() => Ok(dir),
+        Ok(_) => bail!("{} is not a folder", p.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            bail!(
+                "no folder or command named '{}' (see krax --help)",
+                p.display()
+            )
+        }
+        Err(e) => bail!("cannot open {}: {e}", p.display()),
+    }
+}
+
 fn cwd_string(p: Option<PathBuf>) -> Option<String> {
     let p = p.or_else(|| std::env::current_dir().ok())?;
     let p = if p.is_relative() {
@@ -188,13 +206,30 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         no_plugins: cli.no_plugins,
     };
     let server = cli.server.clone();
-    let cmd = cli.cmd.unwrap_or(Cmd::New {
-        name: None,
-        cwd: None,
-        detached: false,
-        attach_existing: true,
-        command: Vec::new(),
-    });
+    let Some(cmd) = cli.cmd else {
+        let dir = cli.path.as_deref().map(folder).transpose()?;
+        nesting_guard(cli.force)?;
+        let cwd = cwd_string(dir);
+        return client::attach(
+            &server,
+            AttachTarget::New {
+                name: cwd
+                    .as_deref()
+                    .map(|c| paths::session_name_for_dir(std::path::Path::new(c))),
+                cwd,
+                command: None,
+                attach_existing: true,
+                by_dir: true,
+            },
+            &spawn,
+        );
+    };
+    if let Some(p) = cli.path {
+        bail!(
+            "give either a folder ({}) or a command, not both",
+            p.display()
+        );
+    }
     match cmd {
         Cmd::New {
             name,
@@ -205,7 +240,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         } => {
             let cwd = cwd_string(cwd);
             let name = name.or_else(|| {
-                // Bare `krax` and `krax new -A`: the session named after the directory.
+                // `krax new -A`: the session named after the directory.
                 attach_existing
                     .then(|| {
                         cwd.as_deref()
@@ -240,6 +275,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                     cwd,
                     command,
                     attach_existing,
+                    by_dir: false,
                 },
                 &spawn,
             )

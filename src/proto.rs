@@ -100,6 +100,10 @@ pub enum AttachTarget {
         cwd: Option<String>,
         command: Option<Vec<String>>,
         attach_existing: bool,
+        /// Attach to the session that was started in `cwd`, whatever its name
+        /// is. When there is none, start one, named after the directory.
+        #[serde(default)]
+        by_dir: bool,
     },
 }
 

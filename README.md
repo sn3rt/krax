@@ -19,7 +19,8 @@ nix build             # ./result/bin/krax
 ## Use
 
 ```sh
-krax                      # attach to the session named after this directory, or create it
+krax                      # open this folder: attach to its session, or start one
+krax ~/src/project        # the same for another folder (./ls for one named like a command)
 krax new -s work -c ~/src # new session (-d: don't attach, -A: attach if it exists, -- cmd)
 krax a [-t work]          # attach (most recent session by default)
 krax ls                   # list sessions

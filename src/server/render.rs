@@ -2,6 +2,7 @@
 //! bar and modal overlays — then diffing against what the client shows.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use super::copymode;
 use super::dissolve::{self, Dir, Fx, Timeline};
@@ -55,11 +56,18 @@ impl State {
                 cwd,
                 command,
                 attach_existing,
+                by_dir,
             } => {
-                let existing = name
-                    .as_deref()
-                    .map(crate::paths::sanitize_name)
-                    .and_then(|n| self.session_by_name(&n).map(|s| s.id));
+                let (name, existing) = if by_dir {
+                    let dir = cwd.as_deref().map(Path::new);
+                    (None, dir.and_then(|d| self.session_in_dir(d)))
+                } else {
+                    let existing = name
+                        .as_deref()
+                        .map(crate::paths::sanitize_name)
+                        .and_then(|n| self.session_by_name(&n).map(|s| s.id));
+                    (name, existing)
+                };
                 match existing {
                     Some(sid) if attach_existing => sid,
                     _ => self.new_session(

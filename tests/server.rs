@@ -1271,3 +1271,65 @@ fn the_log_is_ours_alone() {
     });
     assert_eq!((mode("state/krax"), mode(log)), (0o700, 0o600));
 }
+
+/// `krax <folder>` goes by the folder itself, not just by its name.
+#[test]
+fn a_folder_argument_opens_that_folders_session() {
+    let k = Krax::new("folder");
+    for d in ["a/api", "b/api"] {
+        std::fs::create_dir_all(k.root.join(d)).unwrap();
+    }
+    std::os::unix::fs::symlink(k.root.join("a/api"), k.root.join("link")).unwrap();
+    // Open `args` from `dir`, and say which session that attached to.
+    let open = |dir: &str, args: &str| {
+        let cmd = format!(
+            "cd {}; XDG_RUNTIME_DIR={} exec {BIN} -f -L inner {args}",
+            k.root.join(dir).display(),
+            k.root.join("rt").display()
+        );
+        let new = ["new", "-d", "-s", "host", "--", "/bin/sh", "-c", &cmd];
+        assert!(k.run("outer", &new).status.success());
+        let mut found = Value::Null;
+        k.wait_for("a client", || {
+            let r = k.api("inner", "sessions", &[]);
+            let all = r["result"][0].as_array().cloned().unwrap_or_default();
+            found = all
+                .into_iter()
+                .find(|s| s["attached"] == json!(1))
+                .unwrap_or_default();
+            !found.is_null()
+        });
+        let _ = k.run("outer", &["kill-server"]);
+        k.wait_for("the client to go", || {
+            let all = k.result("inner", "sessions", &[]);
+            all.as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["attached"] == json!(0))
+                && k.api("outer", "sessions", &[])["ok"] == json!(false)
+        });
+        (found["name"].clone(), found["cwd"].clone())
+    };
+    let at = |d: &str| json!(k.root.join(d).canonicalize().unwrap().to_str().unwrap());
+
+    let first = open(".", "a/api");
+    assert_eq!(first, (json!("api"), at("a/api")));
+    let second = open(".", "b/api/");
+    assert_ne!(second.0, first.0, "another folder of the same name");
+    assert_eq!(second.1, at("b/api"));
+
+    assert_eq!(open(".", "link"), first);
+    assert_eq!(open("b/api", ""), second, "no argument: the current folder");
+    assert_eq!(open("b/api", "."), second);
+    assert_eq!(open("b/api", "../../a/api"), first);
+    let all = k.result("inner", "sessions", &[]);
+    assert_eq!(all.as_array().unwrap().len(), 2, "{all}");
+
+    // Commands still win, and typos are explained.
+    assert!(k.run("inner", &["ls"]).status.success());
+    let out = k.run("inner", &["atach"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no folder or command named 'atach'"), "{err}");
+    assert!(!k.run("inner", &["a/api", "ls"]).status.success());
+}

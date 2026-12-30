@@ -519,6 +519,19 @@ impl State {
         self.sessions.iter().find(|s| s.name == name)
     }
 
+    /// The session that was started in `dir`: the one named after it if there
+    /// are more, else the one used last.
+    pub fn session_in_dir(&self, dir: &Path) -> Option<SessionId> {
+        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let dir = real(dir);
+        let name = crate::paths::session_name_for_dir(&dir);
+        self.sessions
+            .iter()
+            .filter(|s| real(&s.cwd) == dir)
+            .max_by_key(|s| (s.name == name, s.last_used))
+            .map(|s| s.id)
+    }
+
     /// Most recently used session, optionally skipping one.
     pub fn recent_session(&self, except: Option<SessionId>) -> Option<SessionId> {
         self.sessions
