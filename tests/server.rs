@@ -1248,3 +1248,26 @@ fn modules_are_not_loaded_from_the_current_directory() {
     let said = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(!said.contains("ok: .config"), "{said}");
 }
+
+#[test]
+fn the_log_is_ours_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let k = Krax::new("log");
+    let mode = |p: &str| {
+        let meta = std::fs::metadata(k.root.join(p)).unwrap();
+        meta.permissions().mode() & 0o777
+    };
+    let log = "state/krax/server-main.log";
+    std::fs::create_dir_all(k.root.join("state/krax")).unwrap();
+    std::fs::write(k.root.join(log), "old\n").unwrap();
+    for (p, m) in [("state/krax", 0o755), (log, 0o644)] {
+        std::fs::set_permissions(k.root.join(p), std::fs::Permissions::from_mode(m)).unwrap();
+    }
+    assert!(k.run("main", &["new", "-d", "-s", "work"]).status.success());
+    k.wait_for("the log", || {
+        std::fs::read_to_string(k.root.join(log))
+            .unwrap()
+            .contains("listening")
+    });
+    assert_eq!((mode("state/krax"), mode(log)), (0o700, 0o600));
+}

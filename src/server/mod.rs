@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -157,7 +157,9 @@ pub fn peer_uid_ok(stream: &UnixStream) -> bool {
 /// Send stdin/stdout to /dev/null and stderr to the server log.
 fn detach_stdio(name: &str) {
     let log_dir = crate::paths::state_dir();
-    let _ = std::fs::create_dir_all(&log_dir);
+    if let Err(e) = crate::paths::ensure_private(&log_dir) {
+        eprintln!("krax: no log: {e}");
+    }
     let log = log_dir.join(format!("server-{name}.log"));
     unsafe {
         let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
@@ -170,8 +172,11 @@ fn detach_stdio(name: &str) {
     if let Ok(f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .mode(0o600)
         .open(&log)
     {
+        // One from an older krax may be readable by everyone.
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
         unsafe {
             libc::dup2(f.as_raw_fd(), 2);
         }
