@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::layout::Dir;
-use crate::config::{Action, Binding, SplitKind};
+use crate::config::{Action, Binding, SplitKind, TabTarget};
 use crate::keys::{Chord, KeyCode};
 
 /// The menu's sections, in the order they are shown.
@@ -99,6 +99,9 @@ fn place(b: &Binding) -> (usize, u8) {
         ClosePane => (0, 5),
         Zoom => (0, 6),
         Equalize => (0, 7),
+        Swap(_) => (0, 8),
+        Rotate => (0, 9),
+        PaneToTab(_) => (0, 10),
         TabNew => (1, 0),
         TabSelect(_) => (1, 1),
         TabPrev => (1, 2),
@@ -138,6 +141,7 @@ fn family(a: &Action) -> Option<(u16, &'static str)> {
     match a {
         Action::Focus(d) => Some((dir(d), "focus pane")),
         Action::Resize(d, _) => Some((dir(d), "resize pane")),
+        Action::Swap(d) => Some((dir(d), "swap pane")),
         Action::TabSelect(n) => Some((*n as u16, "go to tab")),
         _ => None,
     }
@@ -164,6 +168,12 @@ pub fn describe(a: &Action) -> String {
         ClosePane => "close pane".into(),
         Zoom => "zoom pane".into(),
         Equalize => "equalize panes".into(),
+        Swap(d) => format!("swap pane {}", dir_name(d)),
+        Rotate => "turn splits".into(),
+        PaneToTab(TabTarget::Prev) => "pane to previous tab".into(),
+        PaneToTab(TabTarget::Next) => "pane to next tab".into(),
+        PaneToTab(TabTarget::New) => "pane to new tab".into(),
+        PaneToTab(TabTarget::Index(n)) => format!("pane to tab {n}"),
         TabNew => "new tab".into(),
         TabSelect(n) => format!("go to tab {n}"),
         TabPrev => "previous tab".into(),

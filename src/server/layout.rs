@@ -194,6 +194,32 @@ impl Node {
         }
     }
 
+    /// Exchange the places of two leaves.
+    pub fn swap(&mut self, x: PaneId, y: PaneId) {
+        match self {
+            Node::Leaf(id) if *id == x => *id = y,
+            Node::Leaf(id) if *id == y => *id = x,
+            Node::Leaf(_) => {}
+            Node::Split { a, b, .. } => {
+                a.swap(x, y);
+                b.swap(x, y);
+            }
+        }
+    }
+
+    /// Turn every split the other way: side by side becomes stacked and
+    /// back, keeping the ratios.
+    pub fn rotate(&mut self) {
+        if let Node::Split { axis, a, b, .. } = self {
+            *axis = match axis {
+                Axis::X => Axis::Y,
+                Axis::Y => Axis::X,
+            };
+            a.rotate();
+            b.rotate();
+        }
+    }
+
     /// Reset every split to an even ratio.
     pub fn equalize(&mut self) {
         if let Node::Split { ratio, a, b, .. } = self {
@@ -201,6 +227,24 @@ impl Node {
             a.equalize();
             b.equalize();
         }
+    }
+}
+
+/// The way to split a pane so the halves stay closest to square (cells are
+/// about twice as tall as wide).
+pub fn auto_axis(r: Rect) -> Axis {
+    if r.w as u32 >= r.h as u32 * 2 {
+        Axis::X
+    } else {
+        Axis::Y
+    }
+}
+
+/// Whether a pane has room for two along `axis`.
+pub fn can_split(r: Rect, axis: Axis) -> bool {
+    match axis {
+        Axis::X => r.w >= 5,
+        Axis::Y => r.h >= 3,
     }
 }
 
@@ -316,6 +360,22 @@ mod tests {
         assert_eq!(p[0].1, Rect::new(0, 0, 40, 24));
         assert_eq!(s[0].rect, Rect::new(40, 0, 1, 24));
         assert_eq!(p[1].1, Rect::new(41, 0, 40, 24));
+    }
+
+    #[test]
+    fn swapping_exchanges_places_and_rotating_turns_every_split() {
+        let mut n = Node::Leaf(1);
+        n.split(1, 2, Axis::X);
+        n.split(2, 3, Axis::Y);
+        n.swap(1, 3);
+        assert_eq!(n.panes(), [3, 2, 1]);
+        let before = n.clone();
+        n.rotate();
+        let r = rects(&n, Rect::new(0, 0, 21, 11));
+        assert_eq!(r[0], (3, Rect::new(0, 0, 21, 5)), "3 is above the rest");
+        assert_eq!(r[1].1.y, r[2].1.y, "2 and 1 are side by side");
+        n.rotate();
+        assert_eq!(n, before);
     }
 
     #[test]

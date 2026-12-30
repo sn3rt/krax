@@ -57,6 +57,8 @@ krax.action = {
   close = function() return act("close") end,
   zoom = function() return act("zoom") end,
   equalize = function() return act("equalize") end,
+  swap = function(dir) return act("swap", { dir = dir }) end,
+  rotate = function() return act("rotate") end,
   detach = function() return act("detach") end,
   lock = function() return act("lock") end,
   scroll = function() return act("scroll") end,
@@ -64,6 +66,12 @@ krax.action = {
   reload = function() return act("reload") end,
   help = function() return act("help") end,
   send = function(text) return act("send", { text = text }) end,
+  pane = {
+    -- "prev", "next", "new" or a tab number
+    to_tab = function(tab)
+      return act("pane.to_tab", type(tab) == "number" and { index = tab } or { name = tab })
+    end,
+  },
   tab = {
     new = function() return act("tab.new") end,
     next = function() return act("tab.next") end,

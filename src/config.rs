@@ -14,6 +14,17 @@ pub enum SplitKind {
     Auto,
 }
 
+/// Which tab a pane moves to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabTarget {
+    Prev,
+    Next,
+    /// A tab of its own.
+    New,
+    /// 1-based, as shown in the status bar.
+    Index(usize),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Focus(Dir),
@@ -22,6 +33,12 @@ pub enum Action {
     ClosePane,
     Zoom,
     Equalize,
+    /// Trade places with the neighbour in a direction.
+    Swap(Dir),
+    /// Turn side-by-side splits into stacked ones and back.
+    Rotate,
+    /// Move the focused pane to another tab.
+    PaneToTab(TabTarget),
     TabNew,
     TabNext,
     TabPrev,
@@ -59,6 +76,9 @@ impl Action {
             Action::ClosePane => "close",
             Action::Zoom => "zoom",
             Action::Equalize => "equalize",
+            Action::Swap(_) => "swap",
+            Action::Rotate => "rotate",
+            Action::PaneToTab(_) => "pane.to_tab",
             Action::TabNew => "tab.new",
             Action::TabNext => "tab.next",
             Action::TabPrev => "tab.prev",
@@ -108,6 +128,19 @@ impl Action {
             "close" => Action::ClosePane,
             "zoom" => Action::Zoom,
             "equalize" => Action::Equalize,
+            "swap" => Action::Swap(dir()?),
+            "rotate" => Action::Rotate,
+            "pane.to_tab" => Action::PaneToTab(match (arg, num) {
+                (Some("prev"), _) => TabTarget::Prev,
+                (Some("next"), _) => TabTarget::Next,
+                (Some("new"), _) => TabTarget::New,
+                (None, Some(n)) if n >= 1 => TabTarget::Index(n as usize),
+                _ => {
+                    return Err(
+                        "pane.to_tab needs \"prev\", \"next\", \"new\" or a tab number".into(),
+                    );
+                }
+            }),
             "tab.new" => Action::TabNew,
             "tab.next" => Action::TabNext,
             "tab.prev" => Action::TabPrev,
@@ -687,6 +720,28 @@ pub fn default_keys() -> HashMap<Chord, Binding> {
         bind(&mut m, &format!("alt+{k}"), Focus(d));
         bind(&mut m, &format!("alt+shift+{k}"), Resize(d, 2));
     }
+    for (k, d) in [
+        ("h", Dir::Left),
+        ("j", Dir::Down),
+        ("k", Dir::Up),
+        ("l", Dir::Right),
+        ("left", Dir::Left),
+        ("down", Dir::Down),
+        ("up", Dir::Up),
+        ("right", Dir::Right),
+    ] {
+        bind(&mut m, &format!("ctrl+alt+shift+{k}"), Swap(d));
+    }
+    for (k, t) in [
+        ("h", TabTarget::Prev),
+        ("l", TabTarget::Next),
+        ("left", TabTarget::Prev),
+        ("right", TabTarget::Next),
+        ("n", TabTarget::New),
+    ] {
+        bind(&mut m, &format!("ctrl+alt+{k}"), PaneToTab(t));
+    }
+    bind(&mut m, "alt+shift+t", Rotate);
     bind(&mut m, "alt+n", Split(SplitKind::Auto));
     bind(&mut m, "alt+v", Split(SplitKind::Right));
     bind(&mut m, "alt+s", Split(SplitKind::Down));
@@ -762,6 +817,16 @@ mod tests {
             Action::from_parts("tab.select", None, Some(4)),
             Ok(Action::TabSelect(4))
         );
+        assert_eq!(
+            Action::from_parts("pane.to_tab", Some("new"), None),
+            Ok(Action::PaneToTab(TabTarget::New))
+        );
+        assert_eq!(
+            Action::from_parts("pane.to_tab", None, Some(2)),
+            Ok(Action::PaneToTab(TabTarget::Index(2)))
+        );
+        assert!(Action::from_parts("pane.to_tab", None, None).is_err());
+        assert!(Action::from_parts("pane.to_tab", None, Some(0)).is_err());
         assert!(Action::from_parts("focus", Some("sideways"), None).is_err());
         assert!(Action::from_parts("explode", None, None).is_err());
     }

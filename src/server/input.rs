@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use super::help::HelpState;
-use super::layout::{Axis, Dir, PaneId, neighbour};
+use super::layout::{Axis, Dir, PaneId, auto_axis, can_split, neighbour};
 use super::state::{
     ClientId, FloatOp, Job, Loc, Mode, PickerEntry, PickerState, PromptKind, PromptState,
     ScrollState, SessionId, State, base64, float_rect, tab_rects,
@@ -244,6 +244,17 @@ impl State {
                 self.relayout(sid);
                 Ok(())
             }
+            Action::Swap(dir) => self.swap_dir(sid, dir),
+            Action::Rotate => {
+                if let Some(s) = self.session_mut(sid) {
+                    let t = s.tab_mut();
+                    t.root.rotate();
+                    t.zoomed = false;
+                }
+                self.relayout(sid);
+                Ok(())
+            }
+            Action::PaneToTab(to) => self.move_pane_to_tab(sid, to),
             Action::TabNew => {
                 let cwd = self.focused_tile_cwd(sid);
                 self.new_tab(sid, cwd)
@@ -479,6 +490,23 @@ impl State {
         }
     }
 
+    /// Trade places with the neighbour in `dir`; focus stays with the pane.
+    fn swap_dir(&mut self, sid: SessionId, dir: Dir) -> Result<(), String> {
+        let s = self.session_mut(sid).ok_or("no such session")?;
+        if s.focused_float().is_some() {
+            return Err("a float has focus".into());
+        }
+        let area = s.area();
+        let t = s.tab_mut();
+        let (rects, _) = tab_rects(t, area, false);
+        if let Some(other) = neighbour(&rects, t.focused, dir, t.last_focused) {
+            t.root.swap(t.focused, other);
+            t.zoomed = false;
+            self.relayout(sid);
+        }
+        Ok(())
+    }
+
     fn resize_dir(&mut self, sid: SessionId, dir: Dir, cells: u16) {
         let Some(s) = self.session_mut(sid) else {
             return;
@@ -521,16 +549,9 @@ impl State {
         let axis = match kind {
             SplitKind::Right => Axis::X,
             SplitKind::Down => Axis::Y,
-            // Cells are about twice as tall as wide.
-            SplitKind::Auto => {
-                if rect.w as u32 >= rect.h as u32 * 2 {
-                    Axis::X
-                } else {
-                    Axis::Y
-                }
-            }
+            SplitKind::Auto => auto_axis(rect),
         };
-        if (axis == Axis::X && rect.w < 5) || (axis == Axis::Y && rect.h < 3) {
+        if !can_split(rect, axis) {
             return Err("pane too small to split".into());
         }
         let (w, h) = match axis {

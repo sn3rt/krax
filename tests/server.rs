@@ -890,3 +890,64 @@ fn a_middle_click_pastes_what_scroll_mode_copied() {
             .any(|l| l.trim_end() == "$ grab-me")
     });
 }
+
+fn focused_pane(k: &Krax) -> Value {
+    let panes = k.result("inner", "panes", &[]);
+    let found = panes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["focused"] == json!(true));
+    found.expect("a focused pane").clone()
+}
+
+fn act(k: &Krax, action: Value) {
+    k.result("inner", "act", &[action]);
+}
+
+/// Panes trade places, layouts turn, and a pane moves between tabs with its
+/// program still running.
+#[test]
+fn panes_swap_rotate_and_move_between_tabs() {
+    let k = Krax::attached("moves", "");
+    let first = focused_pane(&k)["id"].clone();
+    act(&k, json!({ "action": "split", "dir": "right" }));
+    let second = focused_pane(&k)["id"].clone();
+    assert_ne!(first, second);
+    k.pane_types("alive=yes-it-is\r");
+
+    // The client's own keys: ctrl+alt+shift+left (CSI 1;8D) swaps, and
+    // focus stays with the moved pane, now on the left.
+    k.client_types("\x1b[1;8D");
+    k.wait_for("the swap", || {
+        act(&k, json!({ "action": "focus", "dir": "right" }));
+        let right = focused_pane(&k)["id"].clone();
+        act(&k, json!({ "action": "focus", "dir": "left" }));
+        right == first
+    });
+    assert_eq!(focused_pane(&k)["id"], second);
+
+    // Side by side becomes stacked: full width each.
+    let narrow = focused_pane(&k)["cols"].as_u64().unwrap();
+    act(&k, json!({ "action": "rotate" }));
+    assert!(focused_pane(&k)["cols"].as_u64().unwrap() > narrow);
+
+    let tabs = |k: &Krax| k.result("inner", "sessions", &[])[0]["tabs"].clone();
+    // Out to a tab of its own (ctrl+alt+right would be "next": none yet).
+    act(&k, json!({ "action": "pane.to_tab", "name": "new" }));
+    assert_eq!(tabs(&k), json!(2));
+    assert_eq!(focused_pane(&k)["id"], second);
+    assert_eq!(focused_pane(&k)["tab"], json!(2));
+
+    // And back again (ctrl+alt+left, CSI 1;7D): the empty tab goes.
+    k.client_types("\x1b[1;7D");
+    k.wait_for("the tab to go", || tabs(&k) == json!(1));
+    assert_eq!(focused_pane(&k)["id"], second);
+    assert_eq!(k.result("inner", "panes", &[]).as_array().unwrap().len(), 2);
+
+    // The same shell all along.
+    k.pane_types("echo still-$alive\r");
+    k.wait_for("the shell to answer", || {
+        k.screen("inner").contains("still-yes-it-is")
+    });
+}

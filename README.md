@@ -43,6 +43,8 @@ No prefix: Alt chords act directly, everything else goes to the focused pane.
 | alt+n | new pane (splits the longer side) | alt+v / alt+s | split right / down |
 | alt+x | close pane | alt+z | zoom |
 | alt+= | equalize | alt+t | new tab |
+| ctrl+alt+shift+h/j/k/l, or arrows | swap with that neighbour | alt+shift+t | turn splits: side by side ↔ stacked |
+| ctrl+alt+h/l, or left/right | move pane to previous / next tab | ctrl+alt+n | move pane to a new tab |
 | alt+1..9 | go to tab | alt+i / alt+o | previous / next tab |
 | alt+tab | last tab | alt+r | rename tab |
 | alt+f | toggle the scratch float | alt+shift+f | hide all floats |
@@ -51,6 +53,15 @@ No prefix: Alt chords act directly, everything else goes to the focused pane.
 | alt+g | lock (only alt+g works until pressed again) | alt+d | detach |
 | alt+? | key menu: every binding in effect | | |
 
+- **Moving panes:** a moved pane keeps its program and the focus. Moving the last pane out of a tab closes that tab. A terminal without the kitty keyboard protocol can't send every ctrl+alt+shift chord, so there you can bind others. For example, to swap on alt+shift, as in many tmux configs, in place of resize:
+
+  ```lua
+  for key, dir in pairs({ h = "left", j = "down", k = "up", l = "right" }) do
+    krax.keys["alt+shift+" .. key] = krax.action.swap(dir)
+  end
+  ```
+
+  The others are `krax.action.rotate()` and `krax.action.pane.to_tab("prev" | "next" | "new" | 3)`.
 - **Key menu:** alt+? lists the keys krax actually uses: the defaults, with your config's changes applied (rebound keys show your binding, unbound ones are gone). `j`/`k` move, `enter` runs the highlighted key, `q` closes. Any Alt chord still does its job from inside it.
 - **Picker:** `j`/`k` move, `enter` switches, `n` new, `r` rename, `x` kill, `q` closes.
 - **Scroll mode:** `j`/`k` and `ctrl+d`/`u`/`f`/`b` move, `g`/`G` go to the top or bottom, `[`/`]` jump between prompts. Press `v` to mark, then `y` or `enter` to copy over OSC 52. `q` exits.

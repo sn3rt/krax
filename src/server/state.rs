@@ -12,10 +12,10 @@ use serde_json::{Value, json};
 use super::dissolve::{Dir, Timeline};
 use super::grid::{CursorState, Grid};
 use super::images::{ClientImages, ImageIds};
-use super::layout::{Node, PaneId, Rect, Sep};
+use super::layout::{Node, PaneId, Rect, Sep, auto_axis, can_split};
 use super::pty::{CellPx, DEFAULT_CELL, Pty, SpawnSpec};
 use super::term::{Term, TermEffect};
-use crate::config::{Animations, Config, FloatCwd, FloatSpec, StatusPosition};
+use crate::config::{Animations, Config, FloatCwd, FloatSpec, StatusPosition, TabTarget};
 use crate::proto::{HostColors, ServerMsg};
 
 pub type SessionId = u32;
@@ -61,6 +61,25 @@ pub struct Tab {
     pub focused: PaneId,
     pub last_focused: Option<PaneId>,
     pub zoomed: bool,
+}
+
+impl Tab {
+    /// Take a pane out of the layout, handing focus on. False when it is the
+    /// tab's only pane: the caller then drops the tab.
+    pub fn take_pane(&mut self, id: PaneId) -> bool {
+        if !self.root.remove(id) {
+            return false;
+        }
+        if self.focused == id {
+            self.focused = self
+                .last_focused
+                .filter(|p| self.root.contains(*p))
+                .unwrap_or_else(|| self.root.panes()[0]);
+        }
+        self.last_focused = None;
+        self.zoomed = false;
+        true
+    }
 }
 
 pub struct Float {
@@ -736,20 +755,11 @@ impl State {
                 let Some(s) = self.session_mut(sid) else {
                     return;
                 };
-                let tab = &mut s.tabs[ti];
-                if !tab.root.remove(id) {
+                if s.tabs[ti].take_pane(id) {
+                    self.relayout(sid);
+                } else {
                     // Last pane of the tab.
                     self.remove_tab(sid, ti);
-                } else {
-                    if tab.focused == id {
-                        tab.focused = tab
-                            .last_focused
-                            .filter(|p| tab.root.contains(*p))
-                            .unwrap_or_else(|| tab.root.panes()[0]);
-                    }
-                    tab.last_focused = None;
-                    tab.zoomed = false;
-                    self.relayout(sid);
                 }
             }
         }
@@ -958,6 +968,93 @@ impl State {
         s.active += 1;
         s.float_focus = None;
         self.dirty = true;
+        Ok(())
+    }
+
+    /// Move the focused pane to another tab of its session and follow it
+    /// there. Its program never notices more than a resize. A tab left empty
+    /// goes away.
+    pub fn move_pane_to_tab(&mut self, sid: SessionId, to: TabTarget) -> Result<(), String> {
+        let tab_id = self.next_id();
+        let s = self.session_mut(sid).ok_or("no such session")?;
+        if s.focused_float().is_some() {
+            return Err("a float has focus".into());
+        }
+        let (from, n, area) = (s.active, s.tabs.len(), s.area());
+        let pane = s.tab().focused;
+        let alone = s.tab().root == Node::Leaf(pane);
+        let to = match to {
+            TabTarget::New if alone => return Err("already in a tab of its own".into()),
+            TabTarget::New => None,
+            TabTarget::Index(i) if i > n => return Err(format!("no tab {i}")),
+            TabTarget::Index(i) => Some(i - 1),
+            TabTarget::Prev => Some((from + n - 1) % n),
+            TabTarget::Next => Some((from + 1) % n),
+        };
+        if to == Some(from) {
+            return Err(if n == 1 {
+                "no other tab"
+            } else {
+                "already there"
+            }
+            .into());
+        }
+        // Check for room before touching anything.
+        let split = match to {
+            Some(i) => {
+                let t = &s.tabs[i];
+                let (rects, _) = tab_rects(t, area, false);
+                let r = rects
+                    .iter()
+                    .find(|(id, _)| *id == t.focused)
+                    .map(|(_, r)| *r)
+                    .ok_or("focused pane has no place")?;
+                let axis = auto_axis(r);
+                if !can_split(r, axis) {
+                    return Err("no room in that tab".into());
+                }
+                Some((i, axis))
+            }
+            None => None,
+        };
+        let left_empty = !s.tabs[from].take_pane(pane);
+        match split {
+            Some((i, axis)) => {
+                let t = &mut s.tabs[i];
+                let target = t.focused;
+                t.root.split(target, pane, axis);
+                t.last_focused = Some(target);
+                t.focused = pane;
+                t.zoomed = false;
+                s.active = i;
+                s.last_tab = Some(from);
+                if left_empty {
+                    s.tabs.remove(from);
+                    s.last_tab = None;
+                    if i > from {
+                        s.active -= 1;
+                    }
+                }
+            }
+            None => {
+                s.tabs.insert(
+                    from + 1,
+                    Tab {
+                        id: tab_id,
+                        name: String::new(),
+                        auto_name: true,
+                        root: Node::Leaf(pane),
+                        focused: pane,
+                        last_focused: None,
+                        zoomed: false,
+                    },
+                );
+                s.active = from + 1;
+                s.last_tab = Some(from);
+            }
+        }
+        self.refresh_names();
+        self.relayout(sid);
         Ok(())
     }
 
