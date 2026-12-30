@@ -80,6 +80,7 @@ impl Krax {
         let k = Krax::new(test);
         let dir = k.root.join("config").join("krax");
         std::fs::create_dir_all(&dir).unwrap();
+        let init = format!("local krax = require('krax')\n{init}");
         std::fs::write(dir.join("init.lua"), init).unwrap();
         let new = ["new", "-d", "-s", "work", "--", "/bin/sh"];
         assert!(k.run("inner", &new).status.success());
@@ -1025,4 +1026,50 @@ fn scroll_mode_searches_and_copies_words() {
             .lines()
             .any(|l| l.trim_end() == "$ needle-dir")
     });
+}
+
+/// With `take_drag`, dragging in a program that asked for the mouse selects
+/// text, and a plain click still reaches it, press and release together.
+#[test]
+fn take_drag_selects_in_a_mouse_program_and_leaves_it_the_clicks() {
+    let k = Krax::attached("takedrag", "krax.selection = { take_drag = true }");
+    // Ask for SGR drag reports, then show what arrives.
+    k.pane_types("clear; printf 'grab this\\n\\033[?1002h\\033[?1006h'; stty -echo; cat -v\r");
+    k.wait_for("the program", || {
+        k.screen("outer")
+            .lines()
+            .next()
+            .is_some_and(|l| l.trim_end() == "grab this")
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    k.client_types("\x1b[<0;1;1M\x1b[<32;3;1M\x1b[<32;4;1M\x1b[<0;4;1m");
+    k.wait_for("copied", || k.screen("outer").contains("copied"));
+    k.client_types("\x1b[<0;6;1M\x1b[<0;6;1m\n");
+    k.wait_for("the click", || {
+        k.screen("inner").contains("^[[<0;6;1M^[[<0;6;1m")
+    });
+    let seen = k.screen("inner");
+    assert!(!seen.contains("[<32;"), "no drag reached it: {seen}");
+    assert_eq!(seen.matches("[<0;").count(), 2, "just the click: {seen}");
+}
+
+#[test]
+fn closing_can_ask_first() {
+    let k = Krax::attached("confirm", "krax.confirm_close = true");
+    let panes = |k: &Krax| k.result("inner", "panes", &[]).as_array().unwrap().len();
+    act(&k, json!({ "action": "split", "dir": "right" }));
+    assert_eq!(panes(&k), 2);
+    k.client_types("\x1bx");
+    k.wait_for("the question", || {
+        k.screen("outer").contains("close sh? (y/n)")
+    });
+    k.client_types("n");
+    k.wait_for("the question to go", || {
+        !k.screen("outer").contains("(y/n)")
+    });
+    assert_eq!(panes(&k), 2);
+    k.client_types("\x1bx");
+    k.wait_for("the question", || k.screen("outer").contains("(y/n)"));
+    k.client_types("y");
+    k.wait_for("the pane to close", || panes(&k) == 1);
 }

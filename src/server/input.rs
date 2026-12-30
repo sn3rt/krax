@@ -101,6 +101,11 @@ impl State {
 
     fn run_binding(&mut self, cid: ClientId, b: Binding) {
         match b {
+            Binding::Action(a @ (Action::ClosePane | Action::TabClose))
+                if self.config.confirm_close =>
+            {
+                self.ask_to_close(cid, &a)
+            }
             Binding::Action(a) => self.do_action(cid, a),
             Binding::Lua(index) => self.jobs.push(Job::Key { client: cid, index }),
         }
@@ -572,6 +577,59 @@ impl State {
         Ok(())
     }
 
+    /// `krax.confirm_close`: a key that closes something asks first. Closing
+    /// from Lua or the API does not come through here.
+    fn ask_to_close(&mut self, cid: ClientId, action: &Action) {
+        let Some(s) = self.client_session(cid).and_then(|sid| self.session(sid)) else {
+            return;
+        };
+        let (kind, what) = if *action == Action::TabClose {
+            (
+                PromptKind::CloseTab(s.tab().id),
+                format!("tab {}", s.tab().name),
+            )
+        } else {
+            let pane = s.focused_pane();
+            let name = match s.focused_float() {
+                Some(f) => f.title.clone(),
+                None => self
+                    .panes
+                    .get(&pane)
+                    .map(|p| p.process.clone())
+                    .unwrap_or_default(),
+            };
+            (PromptKind::ClosePane(pane), name)
+        };
+        self.open_prompt(
+            cid,
+            kind,
+            &format!("close {what}? (y/n)"),
+            String::new(),
+            false,
+        );
+    }
+
+    /// The answer was yes. What was asked about may be gone by now.
+    fn close_confirmed(&mut self, kind: &PromptKind) {
+        match *kind {
+            PromptKind::ClosePane(pane) => match self.locate(pane) {
+                Some((sid, Loc::Float(fid))) => self.remove_float(sid, fid, None),
+                Some(_) => self.pane_exited(pane, 0),
+                None => {}
+            },
+            PromptKind::CloseTab(tab) => {
+                let at = self.sessions.iter().find_map(|s| {
+                    let i = s.tabs.iter().position(|t| t.id == tab)?;
+                    Some((s.id, i))
+                });
+                if let Some((sid, i)) = at {
+                    self.remove_tab(sid, i);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn close_focused(&mut self, sid: SessionId) {
         let Some(s) = self.session(sid) else { return };
         if let Some(fid) = s.focused_float().map(|f| f.id) {
@@ -917,6 +975,13 @@ impl State {
             }
             return;
         }
+        if matches!(p.kind, PromptKind::ClosePane(_) | PromptKind::CloseTab(_)) {
+            self.set_mode(cid, Mode::Normal);
+            if matches!(ev.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                self.close_confirmed(&p.kind);
+            }
+            return;
+        }
         if let PromptKind::Search(st) = &p.kind {
             match ev.code {
                 KeyCode::Esc => {
@@ -1025,7 +1090,10 @@ impl State {
                 self.switch_client(cid, new);
                 Ok(())
             }
-            PromptKind::KillSession(_) | PromptKind::Search(_) => Ok(()),
+            PromptKind::KillSession(_)
+            | PromptKind::ClosePane(_)
+            | PromptKind::CloseTab(_)
+            | PromptKind::Search(_) => Ok(()),
         }
     }
 
@@ -1101,6 +1169,32 @@ impl State {
             }
         }
 
+        if let Some((held, hx, hy, mods)) = self.clients.get_mut(&cid).and_then(|c| {
+            // Any other press or the button coming up settles it.
+            matches!(ev.kind, MouseKind::Down | MouseKind::Up | MouseKind::Drag)
+                .then(|| c.held_press.take())
+                .flatten()
+        }) {
+            if ev.kind == MouseKind::Drag && held == pane {
+                // A drag after all: select from where the button went down.
+                if let Some(c) = self.clients.get_mut(&cid) {
+                    c.clicks = None;
+                }
+                self.start_selection(cid, pane, hx, hy, mods.alt());
+                self.drag_selection(cid, sid, pane, ev, area_y);
+                return;
+            }
+            if let Some(p) = self.panes.get_mut(&held) {
+                p.term.clear_selection();
+                let left = MouseButton::Left;
+                let bytes = p
+                    .term
+                    .encode_mouse(MouseKind::Down, left, hx, hy, mods, true);
+                p.pty.write(&bytes);
+                self.dirty = true;
+            }
+        }
+
         let Some(p) = self.panes.get_mut(&pane) else {
             return;
         };
@@ -1109,6 +1203,15 @@ impl State {
             return;
         }
         if p.term.mouse_tracking() {
+            if ev.kind == MouseKind::Down
+                && ev.button == MouseButton::Left
+                && self.config.selection.take_drag.applies(&p.process)
+            {
+                if let Some(c) = self.clients.get_mut(&cid) {
+                    c.held_press = Some((pane, lx, ly, ev.mods));
+                }
+                return;
+            }
             let pressed = matches!(ev.kind, MouseKind::Drag | MouseKind::Down);
             let bytes = p
                 .term

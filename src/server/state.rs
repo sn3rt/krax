@@ -17,6 +17,7 @@ use super::layout::{Node, PaneId, Rect, Sep, auto_axis, can_split};
 use super::pty::{CellPx, DEFAULT_CELL, Env, Pty, SpawnSpec};
 use super::term::{Term, TermEffect};
 use crate::config::{Animations, Config, FloatCwd, FloatSpec, StatusPosition, TabTarget};
+use crate::keys::Mods;
 use crate::proto::{HostColors, ServerMsg};
 
 pub type SessionId = u32;
@@ -263,6 +264,9 @@ pub enum PromptKind {
     RenameSession(SessionId),
     NewSession,
     KillSession(SessionId),
+    /// y closes the pane (or the float it is in).
+    ClosePane(PaneId),
+    CloseTab(TabId),
     /// Typing a search in scroll mode, which goes on afterwards.
     Search(ScrollState),
 }
@@ -340,6 +344,9 @@ pub struct Client {
     pub mouse_buttons: u8,
     /// The pane a left-button selection is being dragged in.
     pub selecting: Option<PaneId>,
+    /// A left press kept from its program until it's clear whether it is a
+    /// click (then the program gets it) or a drag: the pane, and where.
+    pub held_press: Option<(PaneId, u16, u16, Mods)>,
     /// The pane holding this client's selection, if any.
     pub selection: Option<PaneId>,
     /// The last left click — when, where, and how many in a row — for

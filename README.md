@@ -99,6 +99,7 @@ krax.on.pane_exit(function(ev) end)              -- attach, detach, session_crea
 - **Floats:** set `command` (a string or an argv list), `cwd` (`"pane"`, `"session"` or a path), `width` and `height` in percent, optional `x` and `y`, plus `title`, `per_cwd` (one instance per directory), `close_on_exit` and `animate`. Hiding a float keeps its program running. One float is up at a time: showing another hides the one that was up (the rain wipes it as it uncovers the new one). Ad-hoc floats from `krax float` open on top of it instead, so a picker a program opens keeps its parent in view.
 - **Float animations:** floats come and go in Matrix rain, like 0xin's windows. See [Float animations](#float-animations).
 - **Key descriptions:** the alt+? menu describes built-in actions itself. For your own, wrap the binding with a `desc`, as in neovim's keymaps: `{ fn, desc = "…" }` or `{ krax.action.float.toggle("fex"), desc = "files" }`. A function without one is listed by where it's defined (`function, init.lua:24`).
+- **Closing:** `krax.confirm_close = true` makes the keys that close a pane, float or tab ask first (`y` closes, any other key doesn't). Closing from Lua or `krax api` never asks.
 - **Errors:**
   - `krax config check [path]` loads a config and reports problems.
   - A raise while loading the config is fatal and names file and line.
@@ -199,10 +200,15 @@ Selecting works the way it does in forn, but inside each pane:
 
 A program that asked for the mouse (fex, an editor, claude) gets the mouse
 instead. **Shift+drag** leaves krax out entirely: forn or kitty select
-across the whole window, as they would without krax.
+across the whole window, as they would without krax. Or let krax have the
+drags with `take_drag`, for some programs (by process name, as shown in the
+tab) or all: dragging then selects and copies as anywhere else, while clicks
+and the wheel still reach the program. In an editor you probably want the
+drags left alone.
 
 ```lua
 krax.selection = { copy_on_select = true, bg = "#33467c" }  -- forn's defaults; fg unset keeps the text's colour
+krax.selection = { take_drag = { "claude", "codex" } }        -- drags select text in these programs (true: in all)
 krax.keys["alt+shift+y"] = krax.action.copy()                -- copy by key, e.g. with copy_on_select = false
 ```
 

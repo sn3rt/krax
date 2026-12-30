@@ -53,7 +53,12 @@ krax.animations = { show = 360, hide = 380, style = "rain" }
 -- Drag to select text in a pane, as in forn: it is copied when you let go,
 -- and a middle click pastes it. Double-click takes a word, triple-click a
 -- line, alt+drag a block.
-krax.selection = { copy_on_select = true, bg = "#33467c" }
+-- `take_drag` does that inside programs that use the mouse too (true for
+-- all, or a list of names); they still get clicks and the wheel.
+krax.selection = { copy_on_select = true, bg = "#33467c", take_drag = { "claude", "codex" } }
+
+-- Ask before alt+x closes a pane.
+-- krax.confirm_close = true
 
 -- Status bar. Start from a preset ("default", "pills", "powerline", "minimal")
 -- and override any zone (left / center / right), chrome (position, padding,

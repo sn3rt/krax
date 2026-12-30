@@ -487,6 +487,25 @@ impl Default for StatusConfig {
     }
 }
 
+/// Whether a drag selects text even in a program that asked for the mouse.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TakeDrag {
+    Never,
+    Always,
+    /// Only in these programs, by process name.
+    In(Vec<String>),
+}
+
+impl TakeDrag {
+    pub fn applies(&self, process: &str) -> bool {
+        match self {
+            TakeDrag::Never => false,
+            TakeDrag::Always => true,
+            TakeDrag::In(names) => names.iter().any(|n| n == process),
+        }
+    }
+}
+
 /// Selecting text with the mouse (`krax.selection`), as forn does it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectionConfig {
@@ -496,6 +515,9 @@ pub struct SelectionConfig {
     pub bg: Color,
     /// The colour selected text gets; `None` keeps its own.
     pub fg: Option<Color>,
+    /// Drags that would go to a program select text instead; its clicks and
+    /// wheel still reach it.
+    pub take_drag: TakeDrag,
 }
 
 impl Default for SelectionConfig {
@@ -505,6 +527,7 @@ impl Default for SelectionConfig {
             copy_on_select: true,
             bg: Color::Rgb(0x33, 0x46, 0x7c),
             fg: None,
+            take_drag: TakeDrag::Never,
         }
     }
 }
@@ -634,6 +657,8 @@ pub struct Config {
     pub term: String,
     pub scrollback: usize,
     pub mouse: bool,
+    /// Ask before a key closes a pane, float or tab.
+    pub confirm_close: bool,
     /// Accept kitty-graphics images from programs and show them (in
     /// terminals that support kitty graphics).
     pub images: bool,
@@ -657,6 +682,7 @@ impl Default for Config {
             term: "xterm-256color".into(),
             scrollback: 10_000,
             mouse: true,
+            confirm_close: false,
             images: true,
             animations: Animations::default(),
             selection: SelectionConfig::default(),

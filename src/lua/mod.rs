@@ -26,7 +26,7 @@ use serde_json::Value as Json;
 use crate::config::{
     Action, AnimStyle, Animations, Binding, Config, FloatCwd, FloatSpec, PickerConfig, Segment,
     SelectionConfig, StatusBorder, StatusConfig, StatusItem, StatusPosition, StatusPreset,
-    StatusWidget,
+    StatusWidget, TakeDrag,
 };
 use crate::keys::Chord;
 use crate::server::api::REMOTE_VERBS;
@@ -42,6 +42,7 @@ const KNOWN_KEYS: &[&str] = &[
     "term",
     "scrollback",
     "mouse",
+    "confirm_close",
     "images",
     "animations",
     "selection",
@@ -538,6 +539,14 @@ fn read_config(lua: &Lua, warnings: &mut Vec<String>) -> Result<Config, String> 
     if let Some(m) = krax.get::<Option<bool>>("mouse").map_err(lua_err)? {
         cfg.mouse = m;
     }
+    match krax.get::<Value>("confirm_close").map_err(lua_err)? {
+        Value::Nil => {}
+        Value::Boolean(on) => cfg.confirm_close = on,
+        other => warnings.push(format!(
+            "krax.confirm_close: expected true or false, got {}",
+            other.type_name()
+        )),
+    }
     if let Some(i) = krax.get::<Option<bool>>("images").map_err(lua_err)? {
         cfg.images = i;
     }
@@ -903,8 +912,26 @@ fn read_selection(t: &Table, sel: &mut SelectionConfig, warnings: &mut Vec<Strin
                     sel.fg = Some(c);
                 }
             }
+            "take_drag" => {
+                let names = match &v {
+                    Value::Table(list) => list
+                        .sequence_values::<String>()
+                        .collect::<Result<Vec<_>, _>>()
+                        .ok()
+                        .filter(|n| !n.is_empty()),
+                    _ => None,
+                };
+                match (v, names) {
+                    (Value::Boolean(true), _) => sel.take_drag = TakeDrag::Always,
+                    (Value::Boolean(false), _) => sel.take_drag = TakeDrag::Never,
+                    (_, Some(names)) => sel.take_drag = TakeDrag::In(names),
+                    _ => warnings.push(
+                        "krax.selection.take_drag: expected true, false or a list of program names like { \"claude\" }".into(),
+                    ),
+                }
+            }
             other => warnings.push(format!(
-                "krax.selection.{other} is not a setting; it takes copy_on_select, bg and fg"
+                "krax.selection.{other} is not a setting; it takes copy_on_select, take_drag, bg and fg"
             )),
         }
     }
@@ -1670,6 +1697,27 @@ mod tests {
         assert!(w.contains("copy_on_select: expected true or false"), "{w}");
         assert!(w.contains("krax.selection.bg: bad color 'nope'"), "{w}");
         assert!(w.contains("krax.selection.colour is not a setting"), "{w}");
+    }
+
+    #[test]
+    fn taking_drags_and_confirming_are_settings() {
+        let (_, cfg) = host_with("").unwrap();
+        assert!(!cfg.confirm_close);
+        assert!(!cfg.selection.take_drag.applies("claude"));
+        let src = r#"local krax = require("krax")
+            krax.confirm_close = true
+            krax.selection = { take_drag = { "claude", "codex" } }"#;
+        let (host, cfg) = host_with(src).unwrap();
+        assert!(host.warnings.is_empty(), "{:?}", host.warnings);
+        assert!(cfg.confirm_close);
+        assert!(cfg.selection.take_drag.applies("codex"));
+        assert!(!cfg.selection.take_drag.applies("nvim"));
+        let src = r#"local krax = require("krax")
+            krax.confirm_close = "yes"
+            krax.selection = { take_drag = "claude" }"#;
+        let (host, cfg) = host_with(src).unwrap();
+        assert_eq!(host.warnings.len(), 2, "{:?}", host.warnings);
+        assert_eq!(cfg.selection.take_drag, TakeDrag::Never);
     }
 
     #[test]

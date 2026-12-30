@@ -94,6 +94,7 @@ impl State {
                 mouse_pane: None,
                 mouse_buttons: 0,
                 selecting: None,
+                held_press: None,
                 selection: None,
                 clicks: None,
                 tab_hits: Vec::new(),
