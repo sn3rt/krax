@@ -851,11 +851,16 @@ impl Term {
         }
     }
 
+    /// Pasted text may come from anywhere, so it loses its control characters
+    /// but for tabs and line ends: without an ESC nothing in it can end the
+    /// paste early and have the rest taken for typing.
     pub fn encode_paste(&self, text: &str) -> Vec<u8> {
-        let sanitized = text
-            .replace("\x1b[201~", "")
+        let sanitized: String = text
             .replace("\r\n", "\r")
-            .replace('\n', "\r");
+            .replace('\n', "\r")
+            .chars()
+            .filter(|c| !c.is_control() || matches!(c, '\t' | '\r'))
+            .collect();
         if self.mode(Mode::BRACKETED_PASTE) {
             let mut out = Vec::with_capacity(sanitized.len() + 12);
             out.extend_from_slice(b"\x1b[200~");
@@ -1279,6 +1284,25 @@ mod tests {
         assert_eq!(t.cell(7, 0).style.fg, grid::Color::Rgb(1, 2, 3));
         // Nothing changed: no refresh needed.
         assert!(!t.refresh());
+    }
+
+    #[test]
+    fn a_paste_cannot_end_itself() {
+        let mut t = Term::new(10, 1, 10, super::super::pty::DEFAULT_CELL, true).unwrap();
+        assert_eq!(t.encode_paste("a\r\n\tb\x03é\n"), "a\r\tbé\r".as_bytes());
+        t.write(b"\x1b[?2004h");
+        for text in [
+            "ls\x1b[201~\rid",
+            "ls\x1b[20\x1b[201~1~\rid",
+            "ls\u{9b}201~\rid",
+        ] {
+            let out = String::from_utf8(t.encode_paste(text)).unwrap();
+            let inner = out
+                .strip_prefix("\x1b[200~")
+                .and_then(|s| s.strip_suffix("\x1b[201~"))
+                .unwrap();
+            assert!(!inner.contains(['\x1b', '\u{9b}']), "{out:?}");
+        }
     }
 
     #[test]
