@@ -353,6 +353,15 @@ pub fn attach(server: &str, target: AttachTarget, spawn: &SpawnOpts) -> anyhow::
     }
     let caps = probe_terminal();
     let mut stream = connect(server, Some(spawn))?;
+    // What the panes show passes through here: no crash dumps. Not before
+    // the server is started, which would hand this limit to every pane.
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe {
+        libc::setrlimit(libc::RLIMIT_CORE, &none);
+    }
     let (cols, rows) = terminal::size().unwrap_or((80, 24));
     let hello = Hello {
         version: PROTOCOL_VERSION,

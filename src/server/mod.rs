@@ -178,7 +178,17 @@ fn detach_stdio(name: &str) {
     }
 }
 
+/// The server's memory holds every pane's history and environment. Keep it
+/// out of crash dumps, and away from other programs' debuggers. Programs in
+/// panes are not affected: exec resets this.
+fn keep_memory_private() {
+    unsafe {
+        libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0, 0, 0);
+    }
+}
+
 pub fn run(opts: ServerOptions) -> anyhow::Result<()> {
+    keep_memory_private();
     let socket_path = crate::paths::socket_path(&opts.name);
     let state = Rc::new(RefCell::new(State::new(
         Config::default(),

@@ -1181,3 +1181,29 @@ fn a_shared_socket_directory_is_refused() {
     assert!(err.contains("written to by other users"), "{err}");
     assert!(trap.accept().is_err(), "nothing connected to it");
 }
+
+/// The server can't be dumped or debugged; the programs in its panes can.
+#[test]
+fn the_servers_memory_is_private() {
+    let k = Krax::new("memory");
+    let core = "ulimit -c; exec sleep 60";
+    let new = ["new", "-d", "-s", "work", "--", "/bin/sh", "-c", core];
+    assert!(k.run("main", &new).status.success());
+    let log = std::fs::read_to_string(k.root.join("state/krax/server-main.log")).unwrap();
+    let pid = log
+        .split("(pid ")
+        .nth(1)
+        .unwrap()
+        .split(')')
+        .next()
+        .unwrap();
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(std::fs::read(format!("/proc/{pid}/environ")).is_err());
+    }
+    let ours = Command::new("/bin/sh")
+        .args(["-c", "ulimit -c"])
+        .output()
+        .unwrap();
+    let ours = String::from_utf8(ours.stdout).unwrap().trim().to_string();
+    k.wait_for("the pane's own limit", || k.screen("main").trim() == ours);
+}
