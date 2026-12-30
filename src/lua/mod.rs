@@ -97,22 +97,20 @@ impl LuaHost {
             }
         };
 
+        let config_dir = std::path::absolute(&config_dir).unwrap_or(config_dir);
         let lua = Lua::new();
         let rtp = RuntimePath::discover(&config_dir, default_builtin_runtime().as_deref());
-        let extra = rtp.lua_package_path();
-        if !extra.is_empty() {
-            let package: Table = lua.globals().get("package").map_err(lua_err)?;
-            let current: String = package.get("path").unwrap_or_default();
-            package
-                .set(
-                    "path",
-                    if current.is_empty() {
-                        extra
-                    } else {
-                        format!("{extra};{current}")
-                    },
-                )
-                .map_err(lua_err)?;
+        // Lua also looks in the current directory by default, which can be any
+        // project krax happens to be started in: only absolute places stay.
+        let package: Table = lua.globals().get("package").map_err(lua_err)?;
+        for (key, ours) in [("path", rtp.lua_package_path()), ("cpath", String::new())] {
+            let current: String = package.get(key).unwrap_or_default();
+            let places: Vec<&str> = ours
+                .split(';')
+                .chain(current.split(';'))
+                .filter(|p| p.starts_with('/'))
+                .collect();
+            package.set(key, places.join(";")).map_err(lua_err)?;
         }
 
         build_module(&lua, &state, socket_path).map_err(lua_err)?;

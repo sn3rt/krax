@@ -125,7 +125,11 @@ pub fn default_config_dir() -> PathBuf {
     {
         return PathBuf::from(home).join(".config").join("krax");
     }
-    PathBuf::from(".config/krax")
+    // Without $HOME, the one in the user database; never the current directory.
+    std::env::home_dir()
+        .filter(|h| h.is_absolute())
+        .unwrap_or_else(|| PathBuf::from("/"))
+        .join(".config/krax")
 }
 
 /// Resolve optional built-in runtime directory (`$KRAX_RUNTIME` or `<exe>/../share/krax/runtime`).

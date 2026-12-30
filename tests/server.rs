@@ -1207,3 +1207,44 @@ fn the_servers_memory_is_private() {
     let ours = String::from_utf8(ours.stdout).unwrap().trim().to_string();
     k.wait_for("the pane's own limit", || k.screen("main").trim() == ours);
 }
+
+/// The directory krax is started in has no say in what the config loads.
+#[test]
+fn modules_are_not_loaded_from_the_current_directory() {
+    let k = Krax::new("modules");
+    std::fs::write(k.root.join("planted.lua"), "error('planted ran')").unwrap();
+    let conf = k.root.join("config/krax");
+    std::fs::create_dir_all(conf.join("lua")).unwrap();
+    std::fs::write(conf.join("lua/mine.lua"), "return 1").unwrap();
+    std::fs::write(
+        conf.join("init.lua"),
+        "require('mine')\nlocal ok, why = pcall(require, 'planted')\n\
+         assert(not ok and why:find('not found'), why)\n",
+    )
+    .unwrap();
+    let out = k.run("main", &["config", "check"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+
+    // A config named relative to it still finds its own modules.
+    let out = k
+        .cmd("main")
+        .current_dir(&conf)
+        .args(["config", "check", "init.lua"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+
+    // Nor is ./.config used for want of a home.
+    let out = k
+        .cmd("main")
+        .env_remove("HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .current_dir(k.root.join("config"))
+        .args(["config", "check"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(!said.contains("ok: .config"), "{said}");
+}
