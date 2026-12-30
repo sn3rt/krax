@@ -20,10 +20,12 @@ use libghostty_vt::{
     render::{CellIterator, Dirty, ImageIterator, ImageProtocol, RenderState, RowIterator},
     report::SizeReportSize,
     screen::{CellContentTag, CellWide},
+    selection::Selection,
     style::{StyleColor, Underline},
     terminal::{CursorStyle, ScrollViewport},
 };
 
+use super::copymode::Pos;
 use super::grid::{self, Cell, CursorShape, attr};
 use super::pty::CellPx;
 use crate::keys::{KeyCode, KeyEvent, KeyKind, Mods};
@@ -425,16 +427,38 @@ impl Term {
         self.force = true;
     }
 
-    pub fn scroll_top(&mut self) {
-        let _ = self.terminal.scroll_viewport(ScrollViewport::Top);
-        self.force = true;
-    }
-
     pub fn scroll_bottom(&mut self) {
         if self.scroll_offset() > 0 {
             let _ = self.terminal.scroll_viewport(ScrollViewport::Bottom);
             self.force = true;
         }
+    }
+
+    /// Every line there is: scrollback plus screen.
+    pub fn total_lines(&self) -> usize {
+        self.scrollback_len() + self.rows as usize
+    }
+
+    /// The line at the top of the viewport.
+    pub fn viewport_top(&self) -> usize {
+        self.scrollback_len().saturating_sub(self.scroll_offset())
+    }
+
+    /// Scroll just far enough to show `line` (or, if it was out of sight and
+    /// `center` is set, to the middle). Returns its row.
+    pub fn reveal(&mut self, line: usize, center: bool) -> u16 {
+        let (top, rows) = (self.viewport_top(), self.rows as usize);
+        if !(top..top + rows).contains(&line) {
+            let to = if center {
+                line.saturating_sub(rows / 2)
+            } else if line < top {
+                line
+            } else {
+                line + 1 - rows
+            };
+            self.scroll(to.min(self.scrollback_len()) as isize - top as isize);
+        }
+        line.saturating_sub(self.viewport_top()).min(rows - 1) as u16
     }
 
     pub fn jump_prompt(&mut self, delta: isize) {
@@ -518,7 +542,41 @@ impl Term {
 
     /// The selected text, as plain UTF-8 with soft wraps joined.
     pub fn selected_text(&self) -> Option<String> {
-        let sel = self.terminal.selection().ok()??;
+        self.text_of(self.terminal.selection().ok()??)
+    }
+
+    /// The text from one place to another, both included.
+    pub fn text_between(&self, from: Pos, to: Pos) -> Option<String> {
+        let at = |(line, col): Pos| {
+            self.terminal
+                .grid_ref(Point::Screen(Coordinate {
+                    x: col.min(self.cols - 1),
+                    y: line as u32,
+                }))
+                .ok()
+        };
+        self.text_of(self.terminal.select(at(from)?, at(to)?, false))
+    }
+
+    /// One line of the history or screen.
+    pub fn line_text(&self, line: usize) -> String {
+        self.text_between((line, 0), (line, self.cols - 1))
+            .unwrap_or_default()
+    }
+
+    /// Row `y` of the viewport by column, as of the last [`Term::refresh`].
+    pub fn viewport_columns(&self, y: u16) -> Vec<char> {
+        let mut last = ' ';
+        (0..self.cols)
+            .map(|x| {
+                // The second half of a wide character has no text.
+                last = self.cell(x, y).text.chars().next().unwrap_or(last);
+                last
+            })
+            .collect()
+    }
+
+    fn text_of(&self, sel: Selection<'_>) -> Option<String> {
         let mut f = Formatter::new(&self.terminal).ok()?;
         f.set_format(Format::Plain)
             .ok()?
@@ -1297,6 +1355,29 @@ mod tests {
         assert_eq!(t.selected_text(), None);
         t.refresh();
         assert_eq!(t.selected_in(0), None, "the highlight goes with it");
+    }
+
+    #[test]
+    fn history_lines_are_addressed_the_same_way_everywhere() {
+        let mut t = term_with(6, 2, "one\r\n\r\n  日本\r\nabcdefgh\r\nend".as_bytes());
+        assert_eq!(t.total_lines(), 6, "the long line wraps");
+        let lines = t.all_lines();
+        for (i, l) in lines.iter().enumerate() {
+            assert_eq!(l.trim_end(), t.line_text(i).trim_end(), "line {i}");
+        }
+        assert_eq!(lines[3], "abcdef");
+        assert_eq!(t.text_between((3, 1), (4, 0)).as_deref(), Some("bcdefg"));
+        assert_eq!(t.text_between((2, 2), (2, 4)).as_deref(), Some("日本"));
+
+        assert_eq!(t.reveal(0, false), 0);
+        t.refresh();
+        assert_eq!(t.viewport_top(), 0);
+        assert_eq!(t.viewport_columns(0), ['o', 'n', 'e', ' ', ' ', ' ']);
+        assert_eq!(t.reveal(2, false), 1);
+        assert_eq!(t.viewport_top(), 1);
+        t.refresh();
+        assert_eq!(t.viewport_columns(1), [' ', ' ', '日', '日', '本', '本']);
+        assert_eq!(t.reveal(5, true), 1, "no further than the end");
     }
 
     #[test]

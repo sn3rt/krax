@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+use super::copymode::{self, Word};
 use super::help::HelpState;
 use super::layout::{Axis, Dir, PaneId, auto_axis, can_split, neighbour};
 use super::state::{
-    ClientId, FloatOp, Job, Loc, Mode, PickerEntry, PickerState, PromptKind, PromptState,
+    ClientId, FloatOp, Job, Loc, Mode, Pane, PickerEntry, PickerState, PromptKind, PromptState,
     ScrollState, SessionId, State, base64, float_rect, tab_rects,
 };
 use crate::config::{Action, Binding, SplitKind};
@@ -589,16 +590,28 @@ impl State {
         };
         let Some(s) = self.session(sid) else { return };
         let pane = s.focused_pane();
-        let Some(p) = self.panes.get(&pane) else {
+        let Some(p) = self.panes.get_mut(&pane) else {
             return;
         };
-        let row = p.term.rows().saturating_sub(1);
+        // The cursor is only as fresh as the last frame.
+        p.term.refresh();
+        // Start where the program's cursor is, if that's in view.
+        let cur = p.term.cursor();
+        let (row, col) = if p.term.scroll_offset() == 0 {
+            (cur.y, cur.x.min(p.term.cols() - 1))
+        } else {
+            (p.term.rows().saturating_sub(1), 0)
+        };
         self.set_mode(
             cid,
             Mode::Scroll(ScrollState {
                 pane,
                 row,
+                col,
                 anchor: None,
+                lines: false,
+                query: None,
+                backward: false,
             }),
         );
     }
@@ -610,83 +623,143 @@ impl State {
         };
         let rows = p.term.rows();
         let half = (rows / 2).max(1) as isize;
+        let last_col = p.term.cols() - 1;
         let ctrl = ev.mods.ctrl();
         let exit_chord = self
             .config
             .keys
             .get(&chord)
             .is_some_and(|b| matches!(b, Binding::Action(Action::Scroll)));
-        let mut exit = false;
-        let mut copy = false;
-        match ev.code {
-            KeyCode::Esc => exit = true,
-            KeyCode::Char('q') if !ctrl => exit = true,
-            _ if exit_chord => exit = true,
-            KeyCode::Char('j') | KeyCode::Down if !ctrl => {
-                if st.row + 1 < rows {
-                    st.row += 1;
-                } else {
-                    p.term.scroll(1);
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up if !ctrl => {
-                if st.row > 0 {
-                    st.row -= 1;
-                } else {
-                    p.term.scroll(-1);
-                }
-            }
+        let total = p.term.total_lines();
+        let line = p.term.viewport_top() + st.row as usize;
+        let columns = |p: &Pane, line: usize| copymode::columns(p.term.line_text(line).trim_end());
+        // Where the cursor goes, for keys that move it through the text.
+        let mut to = (line, st.col);
+        // The chord spells a shifted letter one way whatever the terminal sent.
+        let code = match chord.code {
+            KeyCode::Char(c) if chord.mods.shift() => KeyCode::Char(c.to_ascii_uppercase()),
+            code => code,
+        };
+        match code {
+            KeyCode::Esc => return self.leave_scroll(cid, st.pane),
+            KeyCode::Char('q') if !ctrl => return self.leave_scroll(cid, st.pane),
+            _ if exit_chord => return self.leave_scroll(cid, st.pane),
             KeyCode::Char('d') if ctrl => p.term.scroll(half),
             KeyCode::Char('u') if ctrl => p.term.scroll(-half),
             KeyCode::Char('f') if ctrl => p.term.scroll(rows as isize),
             KeyCode::Char('b') if ctrl => p.term.scroll(-(rows as isize)),
             KeyCode::PageDown => p.term.scroll(rows as isize),
             KeyCode::PageUp => p.term.scroll(-(rows as isize)),
-            KeyCode::Char('g') | KeyCode::Home if !ev.mods.shift() => {
-                p.term.scroll_top();
-                st.row = 0;
-            }
-            KeyCode::Char('g') | KeyCode::Char('G') | KeyCode::End => {
-                p.term.scroll_bottom();
-                st.row = rows.saturating_sub(1);
-            }
             KeyCode::Char('[') => p.term.jump_prompt(-1),
             KeyCode::Char(']') => p.term.jump_prompt(1),
-            KeyCode::Char('v') | KeyCode::Char('V') | KeyCode::Char(' ') => {
-                let abs = abs_line(p, st.row);
-                st.anchor = if st.anchor.is_some() { None } else { Some(abs) };
+            KeyCode::Char('y') | KeyCode::Enter => return self.copy_scroll(cid, &st),
+            KeyCode::Char('/') | KeyCode::Char('?') => {
+                st.backward = code == KeyCode::Char('?');
+                let label = if st.backward { "search up" } else { "search" };
+                self.open_prompt(cid, PromptKind::Search(st), label, String::new(), false);
+                return;
             }
-            KeyCode::Char('y') | KeyCode::Enter => copy = true,
+            KeyCode::Char('n') => return self.search(cid, st, false),
+            KeyCode::Char('N') => return self.search(cid, st, true),
+            KeyCode::Char('v') | KeyCode::Char(' ') | KeyCode::Char('V') if !ctrl => {
+                let lines = code == KeyCode::Char('V');
+                if st.anchor.is_none() {
+                    st.anchor = Some((line, st.col));
+                } else if st.lines == lines {
+                    st.anchor = None;
+                }
+                st.lines = lines;
+            }
+            KeyCode::Char('j') | KeyCode::Down if !ctrl => to.0 = (line + 1).min(total - 1),
+            KeyCode::Char('k') | KeyCode::Up if !ctrl => to.0 = line.saturating_sub(1),
+            KeyCode::Char('h') | KeyCode::Left if !ctrl => to.1 = st.col.saturating_sub(1),
+            KeyCode::Char('l') | KeyCode::Right if !ctrl => to.1 = (st.col + 1).min(last_col),
+            KeyCode::Char('0') => to.1 = 0,
+            KeyCode::Char('^') => {
+                let text = columns(p, line);
+                to.1 = text.iter().position(|c| !c.is_whitespace()).unwrap_or(0) as u16;
+            }
+            KeyCode::Char('$') => to.1 = columns(p, line).len().saturating_sub(1) as u16,
+            KeyCode::Char(c @ ('w' | 'b' | 'e')) if !ctrl => {
+                let motion = match c {
+                    'w' => Word::Next,
+                    'b' => Word::Back,
+                    _ => Word::End,
+                };
+                to = copymode::word(to, total, motion, |y| columns(p, y));
+            }
+            KeyCode::Char('g') | KeyCode::Home => to.0 = 0,
+            KeyCode::Char('G') | KeyCode::End => to.0 = total - 1,
             _ => {}
         }
-        if copy {
-            let cur = abs_line(p, st.row);
-            let (a, b) = match st.anchor {
-                Some(anchor) => (anchor.min(cur), anchor.max(cur)),
-                None => (cur, cur),
-            };
-            let lines = p.term.all_lines();
-            let text: Vec<&str> = lines
-                .iter()
-                .skip(a)
-                .take(b - a + 1)
-                .map(|l| l.trim_end())
-                .collect();
-            let text = text.join("\n");
+        if to != (line, st.col) {
+            st.row = p.term.reveal(to.0, false);
+            st.col = to.1.min(last_col);
+        }
+        self.set_mode(cid, Mode::Scroll(st));
+    }
+
+    fn leave_scroll(&mut self, cid: ClientId, pane: PaneId) {
+        if let Some(p) = self.panes.get_mut(&pane) {
             p.term.scroll_bottom();
-            let n = b - a + 1;
-            self.copy_text(cid, text);
+        }
+        self.set_mode(cid, Mode::Normal);
+    }
+
+    /// Copy what is marked, or the cursor's line, and leave scroll mode.
+    fn copy_scroll(&mut self, cid: ClientId, st: &ScrollState) {
+        let Some(p) = self.panes.get(&st.pane) else {
             self.set_mode(cid, Mode::Normal);
-            self.set_message(
-                cid,
-                format!("copied {n} line{}", if n == 1 { "" } else { "s" }),
-            );
+            return;
+        };
+        let cur = (p.term.viewport_top() + st.row as usize, st.col);
+        let lines = st.lines || st.anchor.is_none();
+        let (mut a, mut b) = (
+            cur.min(st.anchor.unwrap_or(cur)),
+            cur.max(st.anchor.unwrap_or(cur)),
+        );
+        if lines {
+            a.1 = 0;
+            b.1 = p.term.cols() - 1;
+        }
+        let text = p.term.text_between(a, b).unwrap_or_default();
+        self.leave_scroll(cid, st.pane);
+        if text.is_empty() {
+            self.set_message(cid, "nothing to copy");
             return;
         }
-        if exit {
-            p.term.scroll_bottom();
-            self.set_mode(cid, Mode::Normal);
-            return;
+        self.copy_text(cid, text);
+        let n = b.0 - a.0 + 1;
+        self.set_message(
+            cid,
+            match (lines, n) {
+                (false, _) => "copied".to_string(),
+                (true, 1) => "copied 1 line".to_string(),
+                (true, n) => format!("copied {n} lines"),
+            },
+        );
+    }
+
+    /// Go to the next match of the last search, or the other way with
+    /// `reverse`.
+    fn search(&mut self, cid: ClientId, mut st: ScrollState, reverse: bool) {
+        if let Some(p) = self.panes.get_mut(&st.pane)
+            && let Some(q) = &st.query
+        {
+            let from = (p.term.viewport_top() + st.row as usize, st.col);
+            let hit = copymode::search(&p.term.all_lines(), q, from, st.backward != reverse);
+            let note = match hit {
+                Some((_, false)) => None,
+                Some((_, true)) => Some("search went round".to_string()),
+                None => Some(format!("not found: {q}")),
+            };
+            if let Some(((line, col), _)) = hit {
+                st.row = p.term.reveal(line, true);
+                st.col = col;
+            }
+            if let Some(n) = note {
+                self.set_message(cid, n);
+            }
         }
         self.set_mode(cid, Mode::Scroll(st));
     }
@@ -844,6 +917,24 @@ impl State {
             }
             return;
         }
+        if let PromptKind::Search(st) = &p.kind {
+            match ev.code {
+                KeyCode::Esc => {
+                    self.set_mode(cid, Mode::Scroll(st.clone()));
+                    return;
+                }
+                KeyCode::Enter => {
+                    let mut st = st.clone();
+                    // An empty search repeats the last one.
+                    if !p.input.is_empty() {
+                        st.query = Some(p.input);
+                    }
+                    self.search(cid, st, false);
+                    return;
+                }
+                _ => {}
+            }
+        }
         match ev.code {
             KeyCode::Esc => {
                 done(self, p.back_to_picker);
@@ -934,7 +1025,7 @@ impl State {
                 self.switch_client(cid, new);
                 Ok(())
             }
-            PromptKind::KillSession(_) => Ok(()),
+            PromptKind::KillSession(_) | PromptKind::Search(_) => Ok(()),
         }
     }
 
@@ -1186,11 +1277,4 @@ fn entry_session(e: &PickerEntry) -> Option<SessionId> {
     match e {
         PickerEntry::Session(s) | PickerEntry::Tab(s, _) => Some(*s),
     }
-}
-
-/// Absolute line index (scrollback included) of a viewport row.
-fn abs_line(p: &super::state::Pane, row: u16) -> usize {
-    let total = p.term.scrollback_len() + p.term.rows() as usize;
-    let top = total - p.term.rows() as usize - p.term.scroll_offset();
-    top + row as usize
 }

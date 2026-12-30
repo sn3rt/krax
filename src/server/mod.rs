@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod color;
+pub mod copymode;
 pub mod dissolve;
 pub mod grid;
 pub mod help;

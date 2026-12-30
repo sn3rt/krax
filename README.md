@@ -66,7 +66,11 @@ No prefix: Alt chords act directly, everything else goes to the focused pane.
   The others are `krax.action.rotate()` and `krax.action.pane.to_tab("prev" | "next" | "new" | 3)`.
 - **Key menu:** alt+? lists the keys krax actually uses: the defaults, with your config's changes applied (rebound keys show your binding, unbound ones are gone). `j`/`k` move, `enter` runs the highlighted key, `q` closes. Any Alt chord still does its job from inside it.
 - **Picker:** `j`/`k` move, `enter` switches, `n` new, `r` rename, `x` kill, `q` closes.
-- **Scroll mode:** `j`/`k` and `ctrl+d`/`u`/`f`/`b` move, `g`/`G` go to the top or bottom, `[`/`]` jump between prompts. Press `v` to mark, then `y` or `enter` to copy over OSC 52. `q` exits.
+- **Scroll mode** starts at the program's cursor and moves like vi:
+  - `h`/`j`/`k`/`l`, `w`/`b`/`e`, `0`/`^`/`$`, `g`/`G` and `ctrl+d`/`u`/`f`/`b` move; `[`/`]` jump between prompts.
+  - `/` searches down and `?` up, through the whole history; `n`/`N` go on to the next match or back. Matches light up as you type. A search in lower case ignores case. It looks for plain text, not a regular expression.
+  - `v` (or space) marks characters and `V` marks whole lines. `y` or `enter` copies over OSC 52 and leaves; with nothing marked it copies the line. A line that only wrapped to fit the pane is copied as one.
+  - `q` or `esc` leaves.
 - **Mouse:** click focuses or picks a tab, and the wheel scrolls. Drag to select text and copy it, as in forn: see [Selecting text](#selecting-text). If the program asked for the mouse, events go to it.
 
 ## Config

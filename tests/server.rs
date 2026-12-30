@@ -876,11 +876,7 @@ fn a_middle_click_pastes_what_scroll_mode_copied() {
     // Up from the prompt to the output line, then copy it.
     k.client_types("\x1bu");
     k.wait_for("scroll mode", || k.screen("outer").contains("SCROLL"));
-    let row = |s: String| s.lines().position(|l| l.trim_end() == "grab-me");
-    let up = k.result("inner", "panes", &[])[0]["rows"].as_u64().unwrap() as usize
-        - 1
-        - row(k.screen("inner")).unwrap();
-    k.client_types(&"k".repeat(up));
+    k.client_types("k");
     k.client_types("Vy");
     k.wait_for("copied", || k.screen("outer").contains("copied"));
     k.client_types("\x1b[<1;1;1M\x1b[<1;1;1m");
@@ -1000,5 +996,33 @@ fn attaching_refreshes_the_environment_of_new_panes() {
     );
     k.wait_for("the float's program", || {
         k.screen("inner").contains("found-it")
+    });
+}
+
+/// Scroll mode searches the whole history and copies exactly what is marked.
+#[test]
+fn scroll_mode_searches_and_copies_words() {
+    let k = Krax::attached("search", "");
+    k.pane_types("printf 'path is %s now\\n' /srv/needle-dir; seq 200\r");
+    k.wait_for("the numbers", || k.screen("inner").contains("200\n"));
+    assert!(!k.screen("inner").contains("path is /srv"), "scrolled away");
+
+    k.client_types("\x1bu?NEEDLE\r");
+    k.wait_for("a miss to be reported", || {
+        k.screen("outer").contains("not found: NEEDLE")
+    });
+    k.client_types("?needle\r");
+    k.wait_for("the match", || {
+        k.screen("outer").contains("path is /srv/needle-dir now")
+    });
+
+    // On "needle": mark to the end of the next word but one, "needle-dir".
+    k.client_types("veeey");
+    k.wait_for("copied", || k.screen("outer").contains("copied"));
+    k.client_types("\x1b[<1;1;1M\x1b[<1;1;1m");
+    k.wait_for("the paste", || {
+        k.screen("inner")
+            .lines()
+            .any(|l| l.trim_end() == "$ needle-dir")
     });
 }

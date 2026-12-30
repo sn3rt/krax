@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use super::copymode;
 use super::dissolve::{self, Dir, Fx, Timeline};
 use super::images::{self, ImageIds, ImageUse};
 use super::layout::PaneId;
@@ -325,10 +326,8 @@ impl State {
         let focus_rect = float_inner.or(focused_rect);
 
         // Scroll position indicators and the scroll-mode cursor line.
-        let mut scroll_overlay = None;
-        if let Mode::Scroll(st) = &c.mode {
-            scroll_overlay = Some(st.clone());
-        }
+        let scroll_overlay = c.mode.scroll();
+        let mut scroll_cursor = None;
         let visible_panes: Vec<(u32, Rect)> = rects
             .iter()
             .copied()
@@ -350,7 +349,7 @@ impl State {
                 continue;
             };
             let off = p.term.scroll_offset();
-            let in_scroll = scroll_overlay.as_ref().is_some_and(|st| st.pane == *pid);
+            let in_scroll = scroll_overlay.is_some_and(|(st, _)| st.pane == *pid);
             if off > 0 || in_scroll {
                 let label = format!("[{}/{}]", off, p.term.scrollback_len());
                 let w = label.len() as u16;
@@ -364,33 +363,50 @@ impl State {
                     );
                 }
             }
-            if in_scroll && let Some(st) = &scroll_overlay {
-                let rows = p.term.rows();
-                let total = p.term.scrollback_len() + rows as usize;
-                let top = total - rows as usize - off;
-                let cur = top + st.row as usize;
-                let (a, b) = match st.anchor {
-                    Some(anchor) => (anchor.min(cur), anchor.max(cur)),
-                    None => (cur, cur),
+            if in_scroll && let Some((st, query)) = scroll_overlay {
+                let top = p.term.viewport_top();
+                let cur = (top + st.row as usize, st.col);
+                let marked = st.anchor.map(|a| (a.min(cur), a.max(cur)));
+                let sel = &self.config.selection;
+                let found = self.config.status.mode_style;
+                let mut paint = |x: u16, y: u16, fg: Option<Color>, bg: Color| {
+                    if x < r.w
+                        && let Some(mut cell) = grid.get(r.x + x, y).cloned()
+                    {
+                        cell.style.attrs &= !attr::INVERSE;
+                        cell.style.bg = bg;
+                        cell.style.fg = fg.unwrap_or(cell.style.fg);
+                        grid.set(r.x + x, y, cell);
+                    }
                 };
-                for vy in 0..rows.min(r.h) {
-                    let abs = top + vy as usize;
-                    if abs >= a && abs <= b {
-                        for x in r.x..r.x + r.w {
-                            if let Some(cell) = grid.get(x, r.y + area_y + vy).cloned() {
-                                // Marked lines look like a mouse selection.
-                                let mut cell = cell;
-                                let sel = &self.config.selection;
-                                cell.style.attrs &= !attr::INVERSE;
-                                cell.style.bg = sel.bg;
-                                if let Some(fg) = sel.fg {
-                                    cell.style.fg = fg;
-                                }
-                                grid.set(x, r.y + area_y + vy, cell);
+                for vy in 0..p.term.rows().min(r.h) {
+                    let y = r.y + area_y + vy;
+                    // Marked text looks like a mouse selection.
+                    if let Some((a, b)) = marked {
+                        let line = top + vy as usize;
+                        for x in 0..r.w {
+                            let inside = if st.lines {
+                                (a.0..=b.0).contains(&line)
+                            } else {
+                                (a..=b).contains(&(line, x))
+                            };
+                            if inside {
+                                paint(x, y, sel.fg, sel.bg);
+                            }
+                        }
+                    }
+                    if let Some(q) = query {
+                        for (x0, x1) in copymode::find(&p.term.viewport_columns(vy), q) {
+                            for x in x0..=x1 {
+                                paint(x, y, Some(found.fg), found.bg);
                             }
                         }
                     }
                 }
+                scroll_cursor = Some((
+                    r.x + st.col.min(r.w.saturating_sub(1)),
+                    area_y + r.y + st.row.min(r.h.saturating_sub(1)),
+                ));
             }
         }
 
@@ -415,7 +431,7 @@ impl State {
 
         // Picker overlay. No cursor while the float it belongs to is still
         // falling into place.
-        let mut hide_cursor = matches!(c.mode, Mode::Scroll(_)) || float_arriving;
+        let mut hide_cursor = float_arriving;
         if let Mode::Picker(p) = &c.mode {
             self.draw_picker(&mut grid, p, c.session);
             hide_cursor = true;
@@ -455,7 +471,9 @@ impl State {
                     shape: CursorShape::Block,
                     blink: false,
                 };
-                if let (Some(p), Some(r)) = (self.panes.get(&focus_pane), focus_rect) {
+                if let Some((x, y)) = scroll_cursor {
+                    (cs.x, cs.y, cs.visible) = (x, y, true);
+                } else if let (Some(p), Some(r)) = (self.panes.get(&focus_pane), focus_rect) {
                     let pc = p.term.cursor();
                     cs.x = r.x + pc.x.min(r.w.saturating_sub(1));
                     cs.y = area_y + r.y + pc.y.min(r.h.saturating_sub(1));

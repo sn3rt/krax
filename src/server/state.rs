@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
+use super::copymode::Pos;
 use super::dissolve::{Dir, Timeline};
 use super::grid::{CursorState, Grid};
 use super::images::{ClientImages, ImageIds};
@@ -229,13 +230,19 @@ impl Session {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ScrollState {
     pub pane: PaneId,
-    /// Cursor row inside the pane viewport.
+    /// Cursor position inside the pane viewport.
     pub row: u16,
-    /// Absolute line where a selection started.
-    pub anchor: Option<usize>,
+    pub col: u16,
+    /// Where a selection started, if there is one.
+    pub anchor: Option<Pos>,
+    /// Select whole lines.
+    pub lines: bool,
+    /// What was last searched for, and which way.
+    pub query: Option<String>,
+    pub backward: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -256,6 +263,8 @@ pub enum PromptKind {
     RenameSession(SessionId),
     NewSession,
     KillSession(SessionId),
+    /// Typing a search in scroll mode, which goes on afterwards.
+    Search(ScrollState),
 }
 
 #[derive(Clone, Debug)]
@@ -276,6 +285,22 @@ pub enum Mode {
     Prompt(PromptState),
     /// The key menu (alt+?).
     Help(super::help::HelpState),
+}
+
+impl Mode {
+    /// Scroll mode, also while a search is being typed in it, and the text
+    /// searched for so far.
+    pub fn scroll(&self) -> Option<(&ScrollState, Option<&str>)> {
+        match self {
+            Mode::Scroll(st) => Some((st, st.query.as_deref())),
+            Mode::Prompt(PromptState {
+                kind: PromptKind::Search(st),
+                input,
+                ..
+            }) => Some((st, Some(input))),
+            _ => None,
+        }
+    }
 }
 
 pub use crate::config::Segment;
