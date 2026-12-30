@@ -278,6 +278,18 @@ forn, kitty and ghostty do.
 reads the pane's own screen. Load it before the forn hook, so a pane inside
 krax inside forn clears the pane rather than the whole window.
 
+## Security
+
+- **History** stays in the server's memory: it is never written to disk, is
+  kept out of crash dumps, and is gone when the pane closes.
+- **Other users** can't connect. The socket directory is yours alone, and krax
+  refuses one that belongs to, or can be written to by, somebody else.
+- **Programs running as you** can do what you can: read the visible screens
+  and type into panes, as with tmux. That includes the ones in your panes.
+- **Names and pasted text** lose their control characters, so they can't
+  smuggle escape sequences into your terminal or end a paste early.
+- **Programs in panes** can set your clipboard (OSC 52) but not read it.
+
 ## Talking to krax from other programs
 
 The socket is `$XDG_RUNTIME_DIR/krax/<name>.sock`, or `$KRAX_SOCKET` inside a pane.

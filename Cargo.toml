@@ -16,7 +16,8 @@ libc = "0.2"
 libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "0d92d01ea5da465961d82f33a3eacbdb40b38a56", features = ["kitty-graphics", "png"] }
 miniz_oxide = "0.8"
 mlua = { version = "0.12", features = ["lua54", "vendored", "serialize"] }
-postcard = { version = "1", features = ["use-std"] }
+# Its default features pull in an old heapless with known unsoundness.
+postcard = { version = "1", default-features = false, features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 unicode-width = "0.2"
