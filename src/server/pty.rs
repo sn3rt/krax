@@ -3,7 +3,8 @@
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// Pixel size we report for one cell (size reports, mouse encoding).
 /// Cell size in pixels until a client tells us the real one.
@@ -21,8 +22,14 @@ pub struct CellPx {
 pub struct SpawnSpec {
     pub argv: Vec<String>,
     pub cwd: Option<PathBuf>,
+    /// Set on top of the inherited environment.
     pub env: Vec<(String, String)>,
+    /// What to inherit; `None` is the server's own environment.
+    pub base_env: Option<Env>,
 }
+
+/// An environment shared by the panes that inherit it.
+pub type Env = Rc<Vec<(String, String)>>;
 
 pub struct Pty {
     master: OwnedFd,
@@ -66,7 +73,14 @@ impl Pty {
         let mut argv_ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
         argv_ptrs.push(std::ptr::null());
 
-        let c_env: Vec<CString> = build_env(&spec.env)?;
+        // execvpe would search the server's PATH, not the one the program gets.
+        let c_file = spec
+            .path_var()
+            .and_then(|path| find_in_path(&spec.argv[0], &path))
+            .and_then(|p| CString::new(p.as_os_str().as_encoded_bytes()).ok())
+            .unwrap_or_else(|| c_args[0].clone());
+
+        let c_env: Vec<CString> = build_env(spec)?;
         let mut env_ptrs: Vec<*const libc::c_char> = c_env.iter().map(|s| s.as_ptr()).collect();
         env_ptrs.push(std::ptr::null());
 
@@ -125,7 +139,7 @@ impl Pty {
                     let home = c"/";
                     libc::chdir(home.as_ptr());
                 }
-                libc::execvpe(argv_ptrs[0], argv_ptrs.as_ptr(), env_ptrs.as_ptr());
+                libc::execvpe(c_file.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr());
                 // exec failed: say so on the pty so the pane shows why.
                 let msg = b"krax: could not execute command\r\n";
                 libc::write(1, msg.as_ptr().cast(), msg.len());
@@ -303,18 +317,63 @@ pub fn set_nonblock(fd: RawFd) -> io::Result<()> {
 
 /// The server's environment, minus anything that would confuse a nested
 /// program, plus `extra` (which wins).
-fn build_env(extra: &[(String, String)]) -> io::Result<Vec<CString>> {
+impl SpawnSpec {
+    /// The PATH the program will see, when it isn't the server's.
+    fn path_var(&self) -> Option<String> {
+        let get = |env: &[(String, String)]| {
+            env.iter()
+                .rfind(|(k, _)| k == "PATH")
+                .map(|(_, v)| v.clone())
+        };
+        get(&self.env).or_else(|| self.base_env.as_ref().and_then(|e| get(e)))
+    }
+}
+
+/// The executable a bare command name stands for in `path`.
+fn find_in_path(cmd: &str, path: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    if cmd.contains('/') {
+        return None;
+    }
+    path.split(':')
+        .map(Path::new)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(cmd))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+fn build_env(spec: &SpawnSpec) -> io::Result<Vec<CString>> {
+    let mut extra = spec.env.clone();
+    if let Some(cwd) = &spec.cwd {
+        extra.push(("PWD".into(), cwd.to_string_lossy().into_owned()));
+    }
+    // Other multiplexers' marks, and what was only true of the shell krax
+    // was started from.
     let drop_keys = [
+        "OLDPWD",
+        "COLUMNS",
+        "LINES",
+        "_",
         "TMUX",
         "TMUX_PANE",
         "ZELLIJ",
         "HEXE_SESSION",
         "HEXE_PANE_API_SOCKET",
     ];
-    let mut vars: Vec<(String, String)> = std::env::vars()
+    let inherited: Vec<(String, String)> = match &spec.base_env {
+        Some(env) => env.to_vec(),
+        None => std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect(),
+    };
+    let mut vars: Vec<(String, String)> = inherited
+        .into_iter()
         .filter(|(k, _)| !drop_keys.contains(&k.as_str()) && !extra.iter().any(|(ek, _)| ek == k))
         .collect();
-    vars.extend(extra.iter().cloned());
+    vars.extend(extra);
     vars.into_iter()
         .map(|(k, v)| CString::new(format!("{k}={v}")))
         .collect::<Result<_, _>>()
@@ -364,6 +423,7 @@ mod tests {
             ],
             cwd: None,
             env: vec![("KRAX_T".into(), "krax".into())],
+            base_env: None,
         };
         let pty = Pty::spawn(&spec, 80, 24, DEFAULT_CELL).unwrap();
         let mut out = Vec::new();
@@ -388,6 +448,7 @@ mod tests {
             argv: vec!["/bin/sh".into(), "-c".into(), "exit 7".into()],
             cwd: None,
             env: vec![],
+            base_env: None,
         };
         let mut pty = Pty::spawn(&spec, 80, 24, DEFAULT_CELL).unwrap();
         let mut buf = [0u8; 256];

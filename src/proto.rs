@@ -22,6 +22,8 @@ pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// Upper bound for an API request body.
 pub const MAX_API_REQUEST: usize = 64 * 1024;
+/// A connection's first frame may carry a whole environment.
+pub const MAX_FIRST_FRAME: usize = 8 * 1024 * 1024;
 /// Upper bound for an API response body.
 pub const MAX_API_RESPONSE: usize = 4 * 1024 * 1024;
 /// Maximum nesting depth of JSON values crossing the socket.
@@ -118,6 +120,9 @@ pub struct Hello {
     /// The terminal's own colours, as far as it answered OSC 10/11/4.
     #[serde(default)]
     pub colors: HostColors,
+    /// The environment krax was run in: what new panes get from now on.
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
 }
 
 /// The outer terminal's default foreground, background and first sixteen

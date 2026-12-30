@@ -535,7 +535,7 @@ impl State {
 
     fn split(&mut self, sid: SessionId, kind: SplitKind) -> Result<(), String> {
         let cwd = self.focused_tile_cwd(sid);
-        let (target, rect, name) = {
+        let (target, rect, name, env) = {
             let s = self.session(sid).ok_or("no such session")?;
             let t = s.tab();
             let (rects, _) = tab_rects(t, s.area(), false);
@@ -544,7 +544,7 @@ impl State {
                 .find(|(id, _)| *id == t.focused)
                 .map(|(_, r)| *r)
                 .ok_or("focused pane has no place")?;
-            (t.focused, r, s.name.clone())
+            (t.focused, r, s.name.clone(), s.env.clone())
         };
         let axis = match kind {
             SplitKind::Right => Axis::X,
@@ -559,7 +559,7 @@ impl State {
             Axis::Y => (rect.w, (rect.h - 1) / 2),
         };
         let argv = self.config.shell_argv();
-        let pane = self.spawn_pane(argv, cwd, &name, w, h)?;
+        let pane = self.spawn_pane(argv, cwd, &name, w, h, env)?;
         let s = self.session_mut(sid).ok_or("no such session")?;
         s.float_focus = None;
         let t = s.tab_mut();
@@ -929,7 +929,8 @@ impl State {
                     .get(&cid)
                     .map(|c| (c.cols, c.rows))
                     .unwrap_or((80, 24));
-                let new = self.new_session(name, cwd, None, cols, rows)?;
+                let env = self.session(sid).and_then(|s| s.env.clone());
+                let new = self.new_session(name, cwd, None, cols, rows, env)?;
                 self.switch_client(cid, new);
                 Ok(())
             }

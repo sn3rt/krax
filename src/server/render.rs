@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use super::dissolve::{self, Dir, Fx, Timeline};
 use super::images::{self, ImageIds, ImageUse};
 use super::layout::PaneId;
+use super::pty::Env;
 use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
@@ -42,6 +43,7 @@ impl State {
         // Before any session is made, so its first pane already knows.
         self.set_cell_px(hello.cell_w, hello.cell_h);
         self.set_host_colors(hello.colors);
+        let env = (!hello.env.is_empty()).then(|| Env::new(hello.env));
         let sid = match hello.target {
             AttachTarget::Existing(name) => self
                 .find_session(&name)
@@ -65,6 +67,7 @@ impl State {
                         command,
                         hello.cols,
                         hello.rows,
+                        env.clone(),
                     )?,
                 }
             }
@@ -96,10 +99,15 @@ impl State {
                 graphics: hello.graphics,
                 colors: hello.colors,
                 images: Default::default(),
+                env: env.clone(),
             },
         );
         let name = match self.session_mut(sid) {
             Some(s) => {
+                // New panes get the environment of whoever attached last.
+                if env.is_some() {
+                    s.env = env;
+                }
                 s.last_used = now;
                 s.name.clone()
             }

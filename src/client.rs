@@ -330,6 +330,14 @@ fn parse_probe(buf: &[u8], caps: &mut TermCaps) -> bool {
     })
 }
 
+/// This process's environment, for the panes of the session it opens.
+/// Entries that are not UTF-8 are left out.
+pub fn environment() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
 /// Attach to (or create) a session and run until detached. Returns the exit code.
 pub fn attach(server: &str, target: AttachTarget, spawn: &SpawnOpts) -> anyhow::Result<i32> {
     if !io::IsTerminal::is_terminal(&io::stdin()) || !io::IsTerminal::is_terminal(&io::stdout()) {
@@ -347,6 +355,7 @@ pub fn attach(server: &str, target: AttachTarget, spawn: &SpawnOpts) -> anyhow::
         cell_h: caps.cell.1,
         graphics: caps.graphics,
         colors: caps.colors,
+        env: environment(),
     };
     GRAPHICS.store(caps.graphics, Ordering::SeqCst);
     proto::write_frame(

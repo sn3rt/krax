@@ -32,8 +32,8 @@ use serde_json::{Value, json};
 use crate::config::Config;
 use crate::lua::LuaHost;
 use crate::proto::{
-    self, ClientMsg, FrameBuf, Hello, MAX_API_REQUEST, MAX_API_RESPONSE, MAX_FRAME, ServerMsg,
-    api_err, api_ok,
+    self, ClientMsg, FrameBuf, Hello, MAX_API_REQUEST, MAX_API_RESPONSE, MAX_FIRST_FRAME,
+    MAX_FRAME, ServerMsg, api_err, api_ok,
 };
 use layout::PaneId;
 use state::{ConnId, Job, State};
@@ -560,7 +560,8 @@ impl Server {
             }
             let limit = match c.kind {
                 ConnKind::Client(_) => MAX_FRAME,
-                _ => MAX_API_REQUEST,
+                ConnKind::Pending => MAX_FIRST_FRAME,
+                ConnKind::Api => MAX_API_REQUEST,
             };
             loop {
                 match c.frames.next(limit) {

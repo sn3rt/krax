@@ -33,6 +33,8 @@ Inside a pane, `$KRAX` is set; `krax` refuses to nest unless given `-f`.
 
 When a session ends (you `exit` its last shell, or `krax kill` it), you leave krax with it. You aren't moved into another session that happens to be running; that one keeps running in the background. Killing your own session from the picker is the exception: you're still picking, so you stay in the picker.
 
+**Environment:** new panes, tabs and floats get the environment of the client that attached last (`PATH`, direnv and nix variables, `SSH_AUTH_SOCK`). Attach again from a fresh shell to refresh it. Programs already running keep the environment they started with. Switching a client to another session brings only its connection variables along (`SSH_*`, `DISPLAY`, `WAYLAND_DISPLAY` and the like), so each session keeps its own project's `PATH`.
+
 ## Keys
 
 No prefix: Alt chords act directly, everything else goes to the focused pane.

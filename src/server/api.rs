@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 
 use super::layout::PaneId;
+use super::pty::Env;
 use super::state::{ConnId, FloatOp, Loc, SessionId, State};
 use super::term::ScreenFormat;
 use crate::config::{Action, FloatCwd, FloatSpec};
@@ -304,7 +305,13 @@ impl State {
                 {
                     return Ok(Some(vec![json!(s.name)]));
                 }
-                let sid = self.new_session(name, cwd, command, cols, rows)?;
+                let env = o
+                    .get("env")
+                    .cloned()
+                    .and_then(|e| serde_json::from_value::<Vec<(String, String)>>(e).ok())
+                    .filter(|e| !e.is_empty())
+                    .map(Env::new);
+                let sid = self.new_session(name, cwd, command, cols, rows, env)?;
                 let name = self
                     .session(sid)
                     .map(|s| s.name.clone())

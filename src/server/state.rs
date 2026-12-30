@@ -13,7 +13,7 @@ use super::dissolve::{Dir, Timeline};
 use super::grid::{CursorState, Grid};
 use super::images::{ClientImages, ImageIds};
 use super::layout::{Node, PaneId, Rect, Sep, auto_axis, can_split};
-use super::pty::{CellPx, DEFAULT_CELL, Pty, SpawnSpec};
+use super::pty::{CellPx, DEFAULT_CELL, Env, Pty, SpawnSpec};
 use super::term::{Term, TermEffect};
 use crate::config::{Animations, Config, FloatCwd, FloatSpec, StatusPosition, TabTarget};
 use crate::proto::{HostColors, ServerMsg};
@@ -134,9 +134,39 @@ pub struct Session {
     /// Size of the pane area (excluding the status bar).
     pub cols: u16,
     pub rows: u16,
+    /// What new panes inherit: the environment of the client that attached
+    /// last. `None` falls back to the server's own.
+    pub env: Option<Env>,
 }
 
+/// Variables that say how a client is connected rather than what it is
+/// working on. A client that switches session brings these along.
+const CONNECTION_VARS: [&str; 9] = [
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
+    "SSH_CLIENT",
+    "SSH_CONNECTION",
+    "SSH_TTY",
+    "DBUS_SESSION_BUS_ADDRESS",
+];
+
 impl Session {
+    /// Take over how `client` is connected, keeping the rest (PATH, a
+    /// project's own variables).
+    fn adopt_connection(&mut self, client: &Env) {
+        let Some(env) = &self.env else {
+            self.env = Some(client.clone());
+            return;
+        };
+        let moves = |k: &str| CONNECTION_VARS.contains(&k);
+        let kept = env.iter().filter(|(k, _)| !moves(k));
+        let brought = client.iter().filter(|(k, _)| moves(k));
+        self.env = Some(Env::new(kept.chain(brought).cloned().collect()));
+    }
+
     pub fn tab(&self) -> &Tab {
         &self.tabs[self.active]
     }
@@ -298,6 +328,8 @@ pub struct Client {
     pub colors: HostColors,
     /// Images its terminal holds.
     pub images: ClientImages,
+    /// The environment it attached from.
+    pub env: Option<Env>,
 }
 
 /// Work the Lua host has to do once the state is no longer borrowed.
@@ -580,6 +612,7 @@ impl State {
         session_name: &str,
         cols: u16,
         rows: u16,
+        base_env: Option<Env>,
     ) -> Result<PaneId, String> {
         let id = self.next_id();
         let cols = cols.max(2);
@@ -603,7 +636,12 @@ impl State {
             ("KRAX_PANE".to_string(), id.to_string()),
         ];
         let cwd = cwd.filter(|p| p.is_dir());
-        let spec = SpawnSpec { argv, cwd, env };
+        let spec = SpawnSpec {
+            argv,
+            cwd,
+            env,
+            base_env,
+        };
         let pty = Pty::spawn(&spec, cols, rows, self.cell_px)
             .map_err(|e| format!("spawn failed: {e}"))?;
         let mut term = Term::new(
@@ -875,6 +913,7 @@ impl State {
         command: Option<Vec<String>>,
         cols: u16,
         rows: u16,
+        env: Option<Env>,
     ) -> Result<SessionId, String> {
         let cwd = cwd
             .filter(|p| p.is_dir())
@@ -894,7 +933,7 @@ impl State {
         let argv = command
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| self.config.shell_argv());
-        let pane = self.spawn_pane(argv, Some(cwd.clone()), &name, cols, rows)?;
+        let pane = self.spawn_pane(argv, Some(cwd.clone()), &name, cols, rows, env.clone())?;
         let id = self.next_id();
         let tab_id = self.next_id();
         let now = self.tick();
@@ -921,6 +960,7 @@ impl State {
             last_used: now,
             cols: cols.max(2),
             rows,
+            env,
         });
         self.had_session = true;
         self.jobs.push(Job::Event {
@@ -943,12 +983,12 @@ impl State {
     }
 
     pub fn new_tab(&mut self, sid: SessionId, cwd: Option<PathBuf>) -> Result<(), String> {
-        let (name, cols, rows, scwd) = {
+        let (name, cols, rows, scwd, env) = {
             let s = self.session(sid).ok_or("no such session")?;
-            (s.name.clone(), s.cols, s.rows, s.cwd.clone())
+            (s.name.clone(), s.cols, s.rows, s.cwd.clone(), s.env.clone())
         };
         let argv = self.config.shell_argv();
-        let pane = self.spawn_pane(argv, cwd.or(Some(scwd)), &name, cols, rows)?;
+        let pane = self.spawn_pane(argv, cwd.or(Some(scwd)), &name, cols, rows, env)?;
         let tab_id = self.next_id();
         let process = self.panes[&pane].process.clone();
         let s = self.session_mut(sid).ok_or("no such session")?;
@@ -1077,18 +1117,21 @@ impl State {
     /// Move a client to another session.
     pub fn switch_client(&mut self, cid: ClientId, sid: SessionId) {
         let now = self.tick();
-        let old = match self.clients.get_mut(&cid) {
+        let (old, env) = match self.clients.get_mut(&cid) {
             Some(c) => {
                 let old = c.session;
                 c.session = sid;
                 c.mode = Mode::Normal;
                 c.last_used = now;
-                old
+                (old, c.env.clone())
             }
             None => return,
         };
         if let Some(s) = self.session_mut(sid) {
             s.last_used = now;
+            if let Some(env) = env {
+                s.adopt_connection(&env);
+            }
         }
         self.resize_session(old);
         self.resize_session(sid);
@@ -1261,9 +1304,9 @@ impl State {
         cwd: Option<PathBuf>,
         waiter: Option<ConnId>,
     ) -> Result<FloatId, String> {
-        let (sname, area) = {
+        let (sname, area, env) = {
             let s = self.session(sid).ok_or("no such session")?;
-            (s.name.clone(), s.area())
+            (s.name.clone(), s.area(), s.env.clone())
         };
         let r = float_rect(&spec, area);
         let argv = spec
@@ -1276,6 +1319,7 @@ impl State {
             &sname,
             r.w.saturating_sub(2),
             r.h.saturating_sub(2),
+            env,
         )?;
         let id = self.next_id();
         let title = spec.title.clone().unwrap_or_else(|| name.clone());

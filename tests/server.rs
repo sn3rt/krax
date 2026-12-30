@@ -951,3 +951,54 @@ fn panes_swap_rotate_and_move_between_tabs() {
         k.screen("inner").contains("still-yes-it-is")
     });
 }
+
+/// New panes get the environment of the client that attached last, not the
+/// one the server happened to start in; panes already running keep theirs.
+#[test]
+fn attaching_refreshes_the_environment_of_new_panes() {
+    let k = Krax::new("env");
+    let bin = k.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let tool = bin.join("only-in-client-path");
+    std::fs::write(&tool, "#!/bin/sh\necho found-it; exec sleep 60\n").unwrap();
+    std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // Bigger than an API request may be, as a nix shell's can get.
+    let big = "x".repeat(100_000);
+
+    let new = ["new", "-d", "-s", "work", "--", "/bin/sh"];
+    let started = k.cmd("inner").env("WHO", "first").args(new).status();
+    assert!(started.unwrap().success());
+    // A session made on a running server has its own environment too.
+    let other = ["new", "-d", "-s", "other", "--", "/bin/sh"];
+    let started = k.cmd("inner").env("WHO", "third").args(other).status();
+    assert!(started.unwrap().success());
+
+    let attach = format!(
+        "export WHO=second BIG={big} PATH={}:$PATH XDG_RUNTIME_DIR={}; exec {BIN} -f -L inner attach -t work",
+        bin.display(),
+        k.root.join("rt").display()
+    );
+    let host = ["new", "-d", "-s", "host", "--", "/bin/sh", "-c", &attach];
+    assert!(k.run("outer", &host).status.success());
+    k.wait_for("client attached", || {
+        k.result("inner", "session", &[json!("work")])["attached"] == json!(1)
+    });
+
+    k.pane_types("echo old-$WHO\r");
+    k.wait_for("the old pane", || k.screen("inner").contains("old-first"));
+    act(&k, json!({ "action": "split", "dir": "down" }));
+    k.pane_types("echo new-$WHO-${#BIG}-$KRAX_SESSION; pwd; echo $PWD\r");
+    k.wait_for("the new pane", || {
+        k.screen("inner").contains("new-second-100000-work")
+    });
+
+    // A command is looked up in that PATH as well.
+    assert!(
+        k.run("inner", &["float", "--", "only-in-client-path"])
+            .status
+            .success()
+    );
+    k.wait_for("the float's program", || {
+        k.screen("inner").contains("found-it")
+    });
+}

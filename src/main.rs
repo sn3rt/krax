@@ -211,6 +211,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                     vec![json!({
                         "name": name, "cwd": cwd, "command": command,
                         "cols": cols, "rows": rows, "attach_existing": attach_existing,
+                        "env": client::environment(),
                     })],
                     Some(&spawn),
                 )?;
