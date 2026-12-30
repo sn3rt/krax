@@ -648,6 +648,7 @@ impl Term {
         };
         let mut y = 0usize;
         let mut text = String::new();
+        let mut link: Option<Rc<str>> = None;
         while let Some(row) = rows.next() {
             if y >= self.rows as usize {
                 break;
@@ -666,7 +667,21 @@ impl Term {
                         if x >= cols {
                             break;
                         }
-                        self.cache[base + x] = convert_cell(cell, &mut text);
+                        let mut out = convert_cell(cell, &mut text);
+                        if cell
+                            .raw_cell()
+                            .and_then(|c| c.has_hyperlink())
+                            .unwrap_or(false)
+                        {
+                            // Neighbours mostly share one link: keep one copy.
+                            if let Some(uri) = link_at(&self.terminal, x as u16, y as u32)
+                                && link.as_deref() != Some(uri.as_str())
+                            {
+                                link = Some(uri.into());
+                            }
+                            out.link = link.clone();
+                        }
+                        self.cache[base + x] = out;
                         x += 1;
                     }
                 }
@@ -981,6 +996,18 @@ impl Term {
     }
 }
 
+/// The hyperlink on a viewport cell. Overlong ones, and any that could break
+/// out of the sequence they are sent on in, count as none.
+fn link_at(terminal: &Terminal<'_>, x: u16, y: u32) -> Option<String> {
+    let at = terminal
+        .grid_ref(Point::Viewport(Coordinate { x, y }))
+        .ok()?;
+    let mut buf = [0u8; 4096];
+    let n = at.hyperlink_uri(&mut buf).ok()?;
+    let uri = std::str::from_utf8(buf.get(..n)?).ok()?;
+    (!uri.is_empty() && !uri.chars().any(char::is_control)).then(|| uri.to_string())
+}
+
 fn collect_drawn(
     iter: &mut ImageIterator<'static>,
     snapshot: &libghostty_vt::render::Snapshot<'static, '_>,
@@ -1081,6 +1108,7 @@ fn convert_cell(cell: &libghostty_vt::render::CellIteration<'_, '_>, text: &mut 
                 text: CompactString::const_new(""),
                 width: 0,
                 style: st,
+                link: None,
             };
         }
         CellWide::SpacerHead => return Cell::blank(st),
@@ -1100,6 +1128,7 @@ fn convert_cell(cell: &libghostty_vt::render::CellIteration<'_, '_>, text: &mut 
         text: content,
         width: if matches!(wide, CellWide::Wide) { 2 } else { 1 },
         style: st,
+        link: None,
     }
 }
 
@@ -1378,6 +1407,27 @@ mod tests {
         t.refresh();
         assert_eq!(t.viewport_columns(1), [' ', ' ', '日', '日', '本', '本']);
         assert_eq!(t.reveal(5, true), 1, "no further than the end");
+    }
+
+    #[test]
+    fn cells_know_their_hyperlink() {
+        let mut t = term_with(
+            20,
+            2,
+            b"a\x1b]8;;https://one.test/\x1b\\bc\x1b]8;;http://two.test/\x07d\x1b]8;;\x07e",
+        );
+        let link = |t: &Term, x| t.cell(x, 0).link.as_deref().map(str::to_string);
+        let row: Vec<_> = (0..5).map(|x| link(&t, x)).collect();
+        let (one, two) = (
+            Some("https://one.test/".into()),
+            Some("http://two.test/".into()),
+        );
+        assert_eq!(row, [None, one.clone(), one.clone(), two, None]);
+        // Scrolled away and looked up again: the viewport's own cell.
+        t.write(b"\r\n2\r\n3");
+        t.reveal(0, false);
+        t.refresh();
+        assert_eq!(link(&t, 1), one);
     }
 
     #[test]

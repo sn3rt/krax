@@ -234,6 +234,7 @@ impl State {
             text: CompactString::const_new("·"),
             width: 1,
             style: Style::fg(self.config.border.inactive),
+            link: None,
         };
         let usable_rows = c.rows.saturating_sub(self.status_rows());
         if c.cols > s.cols || usable_rows > s.rows {
@@ -421,6 +422,7 @@ impl State {
                 text: CompactString::from(b.ch.as_str()),
                 width: 1,
                 style: b.style,
+                link: None,
             };
             grid.fill(0, border_row, c.cols, 1, &cell);
         }
@@ -588,6 +590,7 @@ impl State {
             text: CompactString::from(st.fill.as_str()),
             width: 1,
             style: fill_style,
+            link: None,
         };
         grid.fill(0, row, cols, 1, &fill_cell);
         let Some(s) = self.session(c.session) else {
@@ -1170,6 +1173,7 @@ fn placeholder_cell(
             ul: images::id_color(placement),
             attrs: 0,
         },
+        link: None,
     }
 }
 
@@ -1223,6 +1227,7 @@ fn draw_direct_placements(
                         text,
                         width: 1,
                         style,
+                        link: None,
                     },
                 );
                 used = true;
@@ -1337,6 +1342,7 @@ fn draw_separators(
                         text: CompactString::new(ch),
                         width: 1,
                         style: Style::fg(color),
+                        link: None,
                     },
                 );
             }
@@ -1369,6 +1375,7 @@ fn draw_box(grid: &mut Grid, r: Rect, dy: u16, style: Style, title: &str, bold_t
                 text: CompactString::new(ch),
                 width: 1,
                 style,
+                link: None,
             },
         );
     };

@@ -92,6 +92,7 @@ pub fn apply(frame: &mut Grid, source: &Grid, x0: u16, y0: u16, rain: &Rain, fx:
                     text,
                     width: 1,
                     style,
+                    link: None,
                 },
             );
         }
@@ -156,6 +157,7 @@ mod tests {
             text: CompactString::const_new("#"),
             width: 1,
             style: Style::fg(Color::Idx(7)),
+            link: None,
         };
         g.fill(0, 0, 30, 12, &hash);
         g.put_str(10, 5, "漢", Style::default(), 30);
@@ -169,6 +171,7 @@ mod tests {
             text: CompactString::const_new("."),
             width: 1,
             style: Style::fg(Color::Idx(8)),
+            link: None,
         };
         g.fill(0, 0, 40, 16, &dot);
         g

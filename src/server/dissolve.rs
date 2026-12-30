@@ -213,7 +213,17 @@ pub fn apply(frame: &mut Grid, source: &Grid, x0: u16, y0: u16, t: f32, seed: u6
                         ul: Color::Default,
                         attrs,
                     };
-                    overlay.place(x, cy, Cell { text, width, style }, 2);
+                    overlay.place(
+                        x,
+                        cy,
+                        Cell {
+                            text,
+                            width,
+                            style,
+                            link: None,
+                        },
+                        2,
+                    );
                 }
             }
 
@@ -319,7 +329,17 @@ pub fn apply_fade(frame: &mut Grid, source: &Grid, x0: u16, y0: u16, t: f32, fx:
                 ul: Color::Default,
                 attrs,
             };
-            overlay.place(ox, oy, Cell { text, width, style }, 2);
+            overlay.place(
+                ox,
+                oy,
+                Cell {
+                    text,
+                    width,
+                    style,
+                    link: None,
+                },
+                2,
+            );
         }
     }
 
@@ -470,7 +490,17 @@ pub fn apply_deform(
                 ul: Color::Default,
                 attrs,
             };
-            overlay.place(ox, oy, Cell { text, width, style }, 2);
+            overlay.place(
+                ox,
+                oy,
+                Cell {
+                    text,
+                    width,
+                    style,
+                    link: None,
+                },
+                2,
+            );
         }
     }
 
@@ -561,6 +591,7 @@ fn dim_beneath(
         text: under.text.clone(),
         width: under.width,
         style,
+        link: None,
     })
 }
 
@@ -614,6 +645,7 @@ fn char_cell(c: char, style: Style) -> Cell {
         text: one(c).0,
         width: 1,
         style,
+        link: None,
     }
 }
 
@@ -652,6 +684,7 @@ mod tests {
             text: CompactString::const_new("."),
             width: 1,
             style: Style::fg(Color::Idx(8)),
+            link: None,
         };
         g.fill(0, 0, 20, 10, &dot);
         g

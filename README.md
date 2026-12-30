@@ -212,6 +212,13 @@ krax.selection = { take_drag = { "claude", "codex" } }        -- drags select te
 krax.keys["alt+shift+y"] = krax.action.copy()                -- copy by key, e.g. with copy_on_select = false
 ```
 
+## Links
+
+Hyperlinks a program prints (OSC 8: `ls --hyperlink`, `gcc`, claude) keep
+working in panes, and stay with their text through scrolling and reattaching.
+Your terminal opens them. As krax uses the mouse, that takes the keys your
+terminal wants when a program has it, such as ctrl+shift+click in kitty.
+
 ## Float animations
 
 Floats come and go in Matrix rain, the same as 0xin's windows. Each column

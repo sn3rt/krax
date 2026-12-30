@@ -1457,10 +1457,12 @@ mod tests {
     use crate::server::layout::Dir;
 
     fn host_with(src: &str) -> Result<(LuaHost, Config), String> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "krax-lua-test-{}-{}",
             std::process::id(),
-            src.len() ^ (src.as_ptr() as usize)
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("init.lua");

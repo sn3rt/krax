@@ -1,7 +1,9 @@
 //! A cell grid for one client frame, and the diff that turns two frames into
 //! the bytes the outer terminal needs.
 
+use std::hash::{Hash, Hasher};
 use std::io::Write;
+use std::rc::Rc;
 
 use compact_str::CompactString;
 use unicode_width::UnicodeWidthStr;
@@ -102,6 +104,8 @@ pub struct Cell {
     /// column a wide character spills into (never printed).
     pub width: u8,
     pub style: Style,
+    /// Where a hyperlink (OSC 8) on this cell leads.
+    pub link: Option<Rc<str>>,
 }
 
 impl Default for Cell {
@@ -110,6 +114,7 @@ impl Default for Cell {
             text: CompactString::const_new(" "),
             width: 1,
             style: Style::default(),
+            link: None,
         }
     }
 }
@@ -120,6 +125,7 @@ impl Cell {
             text: CompactString::const_new(" "),
             width: 1,
             style,
+            link: None,
         }
     }
 }
@@ -183,6 +189,7 @@ impl Grid {
                 text: CompactString::const_new(""),
                 width: 0,
                 style: cell.style,
+                link: cell.link.clone(),
             };
         }
         self.cells[i] = cell;
@@ -213,6 +220,7 @@ impl Grid {
                     text: CompactString::new(g),
                     width: w as u8,
                     style,
+                    link: None,
                 },
             );
             cx += w;
@@ -291,6 +299,8 @@ pub fn diff(
     }
 
     let mut cur_style: Option<Style> = if full { Some(Style::default()) } else { None };
+    // Every frame ends with no link open.
+    let mut cur_link: Option<&Rc<str>> = None;
     // Where the terminal cursor is, when we are sure.
     let mut pos: Option<(u16, u16)> = None;
 
@@ -308,7 +318,7 @@ pub fn diff(
                 x += 1;
                 continue;
             }
-            if full && cell.width == 1 && cell.text == " " && cell.style == Style::default() {
+            if full && cell.width == 1 && *cell == Cell::default() {
                 // Already cleared by ED 2.
                 x += 1;
                 continue;
@@ -319,6 +329,10 @@ pub fn diff(
             if cur_style != Some(cell.style) {
                 write_sgr(out, cell.style);
                 cur_style = Some(cell.style);
+            }
+            if cur_link != cell.link.as_ref() {
+                write_link(out, cell.link.as_deref());
+                cur_link = cell.link.as_ref();
             }
             if cell.text.is_empty() {
                 out.push(b' ');
@@ -337,6 +351,9 @@ pub fn diff(
         }
     }
 
+    if cur_link.is_some() {
+        write_link(out, None);
+    }
     let cursor_moved = prev_cursor != Some(cursor);
     if out.len() == body_start && !cursor_moved {
         // Nothing changed at all.
@@ -358,6 +375,19 @@ pub fn diff(
         out.extend_from_slice(b"\x1b[?25h");
     }
     out.extend_from_slice(b"\x1b[?2026l");
+}
+
+/// Open a hyperlink, or close the open one. The id ties the pieces of a link
+/// together: a wrapped one, or one repainted bit by bit.
+fn write_link(out: &mut Vec<u8>, uri: Option<&str>) {
+    match uri {
+        Some(uri) => {
+            let mut h = std::hash::DefaultHasher::new();
+            uri.hash(&mut h);
+            let _ = write!(out, "\x1b]8;id=krax-{:x};{uri}\x1b\\", h.finish());
+        }
+        None => out.extend_from_slice(b"\x1b]8;;\x1b\\"),
+    }
 }
 
 fn write_sgr(out: &mut Vec<u8>, s: Style) {
@@ -470,6 +500,30 @@ mod tests {
         assert!(s.contains("\x1b[2;5H"), "{s:?}");
         assert!(s.contains('x'));
         assert!(!s.contains("\x1b[2J"));
+    }
+
+    #[test]
+    fn links_open_and_close_around_their_cells() {
+        let a = Grid::new(10, 1);
+        let mut b = a.clone();
+        b.put_str(0, 0, "abcd", Style::default(), 10);
+        let uri: Rc<str> = "https://krax.test/".into();
+        for x in [1, 2] {
+            b.cells[x].link = Some(uri.clone());
+        }
+        let mut out = Vec::new();
+        diff(Some(&a), &b, cursor(), Some(cursor()), &mut out);
+        let s = String::from_utf8(out).unwrap();
+        let open = s.find("https://krax.test/\x1b\\bc\x1b]8;;\x1b\\d");
+        assert!(open.is_some(), "{s:?}");
+        assert_eq!(s.matches("\x1b]8;").count(), 2);
+        // A link that runs to the last changed cell is closed all the same.
+        let mut c = b.clone();
+        c.cells[3].link = Some(uri);
+        let mut out = Vec::new();
+        diff(Some(&b), &c, cursor(), Some(cursor()), &mut out);
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("\x1b\\d\x1b]8;;\x1b\\"), "{s:?}");
     }
 
     #[test]

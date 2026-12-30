@@ -1073,3 +1073,16 @@ fn closing_can_ask_first() {
     k.client_types("y");
     k.wait_for("the pane to close", || panes(&k) == 1);
 }
+
+/// A program's hyperlinks (OSC 8) reach the terminal krax runs in.
+#[test]
+fn hyperlinks_reach_the_outer_terminal() {
+    let k = Krax::attached("links", "");
+    k.pane_types(
+        "printf '\\033]8;;https://krax.test/page\\033\\\\click%s\\033]8;;\\033\\\\\\n' -me\r",
+    );
+    k.wait_for("the link's text", || k.screen("outer").contains("click-me"));
+    let vt = k.result("outer", "screen_text", &[json!({ "format": "vt" })]);
+    let vt = vt.as_str().unwrap();
+    assert!(vt.contains("https://krax.test/page"), "{vt:?}");
+}
