@@ -1164,3 +1164,20 @@ fn a_folder_name_cannot_send_escapes_through_ls() {
         "{ls:?}"
     );
 }
+
+/// A socket directory others can write to may hold someone else's server.
+#[test]
+fn a_shared_socket_directory_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let k = Krax::new("shareddir");
+    let dir = k.root.join("rt/krax");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let trap = std::os::unix::net::UnixListener::bind(dir.join("main.sock")).unwrap();
+    trap.set_nonblocking(true).unwrap();
+    let out = k.run("main", &["new", "-d", "-s", "work"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("written to by other users"), "{err}");
+    assert!(trap.accept().is_err(), "nothing connected to it");
+}

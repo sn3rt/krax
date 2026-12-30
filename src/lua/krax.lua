@@ -219,7 +219,9 @@ end
 local function runtime_dir(tool)
   local base = os.getenv("XDG_RUNTIME_DIR")
   if base and base ~= "" then return base .. "/" .. tool end
-  return "/tmp/" .. tool .. "-" .. (os.getenv("UID") or "0")
+  -- krax itself falls back to a directory in /tmp, but Lua cannot tell whose
+  -- that is. Use $KRAX_SOCKET or { path = ... } there.
+  return nil
 end
 
 local function host_fs()
@@ -248,7 +250,7 @@ local function find(where)
   end
   local dir = runtime_dir("krax")
   local fs = host_fs()
-  if not fs then return {} end
+  if not dir or not fs then return {} end
   local entries = fs.ls(dir) or {}
   local out = {}
   for _, name in ipairs(entries) do

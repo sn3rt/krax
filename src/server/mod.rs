@@ -121,8 +121,7 @@ fn install_signals() -> io::Result<RawFd> {
 /// Bind the server socket, replacing a stale one.
 fn bind(path: &Path) -> io::Result<UnixListener> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        crate::paths::ensure_private(dir)?;
     }
     if path.exists() {
         if UnixStream::connect(path).is_ok() {
@@ -139,7 +138,8 @@ fn bind(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
-fn peer_uid_ok(stream: &UnixStream) -> bool {
+/// Whether the other end of a socket runs as our user.
+pub fn peer_uid_ok(stream: &UnixStream) -> bool {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let rc = unsafe {

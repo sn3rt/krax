@@ -32,7 +32,15 @@ pub struct SpawnOpts {
 /// listening (and `spawn` allows it).
 pub fn connect(server: &str, spawn: Option<&SpawnOpts>) -> anyhow::Result<UnixStream> {
     let path = crate::paths::socket_path(server);
+    // What we send includes the environment: only to a server of our own.
+    match crate::paths::check_private(&crate::paths::runtime_dir()) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     if let Ok(s) = UnixStream::connect(&path) {
+        if !crate::server::peer_uid_ok(&s) {
+            bail!("{} belongs to another user's server", path.display());
+        }
         return Ok(s);
     }
     let Some(opts) = spawn else {
