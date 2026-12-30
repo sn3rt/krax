@@ -565,7 +565,7 @@ impl State {
             Axis::Y => (rect.w, (rect.h - 1) / 2),
         };
         let argv = self.config.shell_argv();
-        let pane = self.spawn_pane(argv, cwd, &name, w, h, env)?;
+        let pane = self.spawn_pane(argv, cwd, &name, w, h, env.into())?;
         let s = self.session_mut(sid).ok_or("no such session")?;
         s.float_focus = None;
         let t = s.tab_mut();

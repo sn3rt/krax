@@ -178,6 +178,17 @@ pub enum Binding {
     Lua(usize),
 }
 
+/// Whether a float may set a variable of this name.
+pub fn check_env_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains(['=', '\0']) {
+        Err(format!("env: '{name}' is not a variable name"))
+    } else if name == "KRAX" || name.starts_with("KRAX_") {
+        Err(format!("env: krax sets {name} itself"))
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FloatCwd {
     /// The focused pane's working directory.
@@ -201,6 +212,11 @@ pub struct FloatSpec {
     pub title: Option<String>,
     /// One instance per working directory instead of one per session.
     pub per_cwd: bool,
+    /// One instance per git working tree, started at its root. Outside of
+    /// one it is the same as `per_cwd`, which it takes precedence over.
+    pub per_git: bool,
+    /// Variables set for its program, over what it inherits.
+    pub env: BTreeMap<String, String>,
     pub close_on_exit: bool,
     /// Dissolve in and out (`krax.animations`) rather than appear at once.
     pub animate: bool,
@@ -217,6 +233,8 @@ impl Default for FloatSpec {
             y: None,
             title: None,
             per_cwd: false,
+            per_git: false,
+            env: BTreeMap::new(),
             close_on_exit: true,
             animate: true,
         }

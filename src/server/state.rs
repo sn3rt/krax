@@ -14,7 +14,7 @@ use super::dissolve::{Dir, Timeline};
 use super::grid::{CursorState, Grid};
 use super::images::{ClientImages, ImageIds};
 use super::layout::{Node, PaneId, Rect, Sep, auto_axis, can_split};
-use super::pty::{CellPx, DEFAULT_CELL, Env, Pty, SpawnSpec};
+use super::pty::{CellPx, DEFAULT_CELL, Env, PaneEnv, Pty, SpawnSpec};
 use super::term::{Term, TermEffect};
 use crate::config::{Animations, Config, FloatCwd, FloatSpec, StatusPosition, TabTarget};
 use crate::keys::Mods;
@@ -644,13 +644,13 @@ impl State {
         session_name: &str,
         cols: u16,
         rows: u16,
-        base_env: Option<Env>,
+        pane_env: PaneEnv,
     ) -> Result<PaneId, String> {
         let id = self.next_id();
         let cols = cols.max(2);
         let rows = rows.max(1);
         let socket = self.socket_path.to_string_lossy().into_owned();
-        let env = vec![
+        let mut env = vec![
             ("TERM".to_string(), self.config.term.clone()),
             ("COLORTERM".to_string(), "truecolor".to_string()),
             ("TERM_PROGRAM".to_string(), "krax".to_string()),
@@ -667,12 +667,14 @@ impl State {
             ("KRAX_SESSION".to_string(), session_name.to_string()),
             ("KRAX_PANE".to_string(), id.to_string()),
         ];
+        env.retain(|(k, _)| !pane_env.vars.contains_key(k));
+        env.extend(pane_env.vars);
         let cwd = cwd.filter(|p| p.is_dir());
         let spec = SpawnSpec {
             argv,
             cwd,
             env,
-            base_env,
+            base_env: pane_env.base,
         };
         let pty = Pty::spawn(&spec, cols, rows, self.cell_px)
             .map_err(|e| format!("spawn failed: {e}"))?;
@@ -965,7 +967,14 @@ impl State {
         let argv = command
             .filter(|c| !c.is_empty())
             .unwrap_or_else(|| self.config.shell_argv());
-        let pane = self.spawn_pane(argv, Some(cwd.clone()), &name, cols, rows, env.clone())?;
+        let pane = self.spawn_pane(
+            argv,
+            Some(cwd.clone()),
+            &name,
+            cols,
+            rows,
+            env.clone().into(),
+        )?;
         let id = self.next_id();
         let tab_id = self.next_id();
         let now = self.tick();
@@ -1020,7 +1029,7 @@ impl State {
             (s.name.clone(), s.cols, s.rows, s.cwd.clone(), s.env.clone())
         };
         let argv = self.config.shell_argv();
-        let pane = self.spawn_pane(argv, cwd.or(Some(scwd)), &name, cols, rows, env)?;
+        let pane = self.spawn_pane(argv, cwd.or(Some(scwd)), &name, cols, rows, env.into())?;
         let tab_id = self.next_id();
         let process = self.panes[&pane].process.clone();
         let s = self.session_mut(sid).ok_or("no such session")?;
@@ -1242,8 +1251,11 @@ impl State {
                 }
             }
         };
-        let cwd = self.float_cwd(sid, &spec);
-        let key = if spec.per_cwd {
+        let mut cwd = self.float_cwd(sid, &spec);
+        if spec.per_git {
+            cwd = cwd.map(|dir| git_root(&dir).unwrap_or(dir));
+        }
+        let key = if spec.per_cwd || spec.per_git {
             cwd.as_ref()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default()
@@ -1351,7 +1363,10 @@ impl State {
             &sname,
             r.w.saturating_sub(2),
             r.h.saturating_sub(2),
-            env,
+            PaneEnv {
+                base: env,
+                vars: spec.env.clone(),
+            },
         )?;
         let id = self.next_id();
         let title = spec.title.clone().unwrap_or_else(|| name.clone());
@@ -1464,6 +1479,14 @@ pub fn float_rect(spec: &FloatSpec, area: Rect) -> Rect {
         None => free_y / 2,
     };
     Rect::new(area.x + x, area.y + y, w, h)
+}
+
+/// The working tree a directory is in: the nearest one up that has a `.git`.
+/// That is a file in a worktree or submodule, which count as their own.
+fn git_root(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|d| d.join(".git").exists())
+        .map(Path::to_path_buf)
 }
 
 pub fn unix_now() -> u64 {

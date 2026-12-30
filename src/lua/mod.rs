@@ -800,6 +800,30 @@ fn float_from_table(t: &Table) -> Result<FloatSpec, String> {
     if let Some(p) = t.get::<Option<bool>>("per_cwd").map_err(lua_err)? {
         spec.per_cwd = p;
     }
+    if let Some(p) = t.get::<Option<bool>>("per_git").map_err(lua_err)? {
+        spec.per_git = p;
+    }
+    if let Some(env) = t.get::<Option<Table>>("env").map_err(lua_err)? {
+        for pair in env.pairs::<Value, Value>() {
+            let (k, v) = pair.map_err(lua_err)?;
+            let Value::String(k) = k else {
+                return Err("env is keyed by variable name, like { NO_COLOR = \"1\" }".into());
+            };
+            let k = k.to_string_lossy();
+            let v = match v {
+                Value::String(s) => s.to_string_lossy(),
+                Value::Integer(n) => n.to_string(),
+                other => {
+                    return Err(format!(
+                        "env.{k} must be a string, got {}",
+                        other.type_name()
+                    ));
+                }
+            };
+            crate::config::check_env_name(&k)?;
+            spec.env.insert(k, v);
+        }
+    }
     if let Some(c) = t.get::<Option<bool>>("close_on_exit").map_err(lua_err)? {
         spec.close_on_exit = c;
     }
@@ -1915,6 +1939,21 @@ krax.keys["alt+b"] = { krax.action.zoom(), desc = 3 }
         host.fire("bell", &serde_json::json!({ "pane": 7 }));
         let ran: Table = host.lua.globals().get("ran").unwrap();
         assert_eq!(ran.get::<i64>(1).unwrap(), 7);
+    }
+
+    #[test]
+    fn floats_take_a_git_scope_and_variables() {
+        let src = r#"local krax = require("krax")
+            krax.floats.agent = { command = "claude", per_git = true, env = { NO_COLOR = 1, MODE = "x y" } }
+            krax.floats.bad = { env = { ["A=B"] = "1" } }
+            krax.floats.ours = { env = { KRAX_PANE = "1" } }"#;
+        let (host, cfg) = host_with(src).unwrap();
+        let f = &cfg.floats["agent"];
+        assert!(f.per_git && !f.per_cwd);
+        assert_eq!(f.env["NO_COLOR"], "1");
+        assert_eq!(f.env["MODE"], "x y");
+        assert_eq!(host.warnings.len(), 2, "{:?}", host.warnings);
+        assert!(!cfg.floats.contains_key("bad"));
     }
 
     #[test]

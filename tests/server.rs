@@ -1086,3 +1086,66 @@ fn hyperlinks_reach_the_outer_terminal() {
     let vt = vt.as_str().unwrap();
     assert!(vt.contains("https://krax.test/page"), "{vt:?}");
 }
+
+/// A `per_git` float is one program for a whole working tree, started at its
+/// root, and a float's `env` reaches its program.
+#[test]
+fn per_git_floats_belong_to_the_repository() {
+    let k = Krax::attached(
+        "pergit",
+        "krax.floats.agent = { command = 'echo in $PWD as $WHO with $TERM; exec sleep 60', \
+         per_git = true, env = { WHO = 'agent', TERM = 'mine' }, animate = false }",
+    );
+    for d in ["repo/.git", "repo/src/deep", "tree/sub", "plain"] {
+        std::fs::create_dir_all(k.root.join(d)).unwrap();
+    }
+    // A linked worktree's .git is a file.
+    std::fs::write(k.root.join("tree/.git"), "gitdir: elsewhere\n").unwrap();
+
+    // Go somewhere in the tiled pane, toggle the float up, and say which
+    // float that is and what it shows.
+    let visit = |dir: &str| {
+        let to = k.root.join(dir);
+        let shell = k.result("inner", "panes", &[])[0]["id"].clone();
+        let cd = format!("cd {}\r", to.display());
+        assert!(
+            k.run("inner", &["send", "-p", &shell.to_string(), &cd])
+                .status
+                .success()
+        );
+        k.wait_for("the cd", || {
+            k.result("inner", "pane", std::slice::from_ref(&shell))["cwd"]
+                == json!(to.to_str().unwrap())
+        });
+        k.result("inner", "float_show", &[json!("agent")]);
+        // The path may wrap.
+        let text = || k.screen("inner").replace('\n', "");
+        k.wait_for("the float", || text().contains("as agent with mine"));
+        let seen = (focused_pane(&k)["id"].clone(), text());
+        k.result("inner", "float_hide", &[json!("agent")]);
+        seen
+    };
+    let (root, text) = visit("repo");
+    let at = |d: &str| format!("in {} as", k.root.join(d).display());
+    assert!(text.contains(&at("repo")), "{text}");
+    let (deep, _) = visit("repo/src/deep");
+    assert_eq!(root, deep, "the same float all over the repository");
+    let (tree, text) = visit("tree/sub");
+    assert_ne!(root, tree);
+    assert!(text.contains(&at("tree")), "{text}");
+    let (plain, text) = visit("plain");
+    assert!(plain != root && plain != tree);
+    assert!(text.contains(&at("plain")), "{text}");
+
+    // Ad-hoc floats take variables on the command line.
+    let run = |args: &[&str]| k.run("inner", args).status.code();
+    let sh = ["--", "/bin/sh", "-c", "exit $CODE"];
+    assert_eq!(
+        run(&[&["float", "--wait", "-e", "CODE=7"], &sh[..]].concat()),
+        Some(7)
+    );
+    assert_eq!(
+        run(&[&["float", "-e", "KRAX_PANE=7"], &sh[..]].concat()),
+        Some(2)
+    );
+}

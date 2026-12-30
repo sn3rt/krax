@@ -361,6 +361,15 @@ impl State {
                 if let Some(a) = o.get("animate").and_then(Value::as_bool) {
                     spec.animate = a;
                 }
+                if let Some(env) = o.get("env").and_then(Value::as_object) {
+                    for (k, v) in env {
+                        crate::config::check_env_name(k)?;
+                        let v = v
+                            .as_str()
+                            .ok_or_else(|| format!("env.{k} must be a string"))?;
+                        spec.env.insert(k.clone(), v.to_string());
+                    }
+                }
                 let cwd = match o.get("cwd").and_then(Value::as_str) {
                     Some(c) => {
                         spec.cwd = FloatCwd::Path(c.to_string());

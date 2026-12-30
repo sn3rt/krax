@@ -9,6 +9,7 @@ mod proto;
 mod server;
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -106,6 +107,9 @@ enum Cmd {
         /// Appear and go at once instead of dissolving in and out.
         #[arg(long)]
         no_animate: bool,
+        /// Set a variable for the command (repeatable).
+        #[arg(short = 'e', long = "env", value_name = "NAME=VALUE", value_parser = parse_var)]
+        env: Vec<(String, String)>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -152,6 +156,12 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn parse_var(s: &str) -> Result<(String, String), String> {
+    let (k, v) = s.split_once('=').ok_or("expected NAME=VALUE")?;
+    config::check_env_name(k)?;
+    Ok((k.to_string(), v.to_string()))
 }
 
 fn nesting_guard(force: bool) -> anyhow::Result<()> {
@@ -322,6 +332,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             wait,
             keep,
             no_animate,
+            env,
             command,
         } => {
             let req = json!({
@@ -334,6 +345,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 "wait": wait,
                 "close_on_exit": !keep,
                 "animate": !no_animate,
+                "env": env.into_iter().collect::<BTreeMap<_, _>>(),
             });
             if wait {
                 let reply = client::call_wait(&server, "float_open", vec![req])?;

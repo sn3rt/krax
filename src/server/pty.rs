@@ -1,5 +1,6 @@
 //! Non-blocking PTY with a child process (adapted from forn's `pty.rs`).
 
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -26,6 +27,23 @@ pub struct SpawnSpec {
     pub env: Vec<(String, String)>,
     /// What to inherit; `None` is the server's own environment.
     pub base_env: Option<Env>,
+}
+
+/// What a pane's program gets on top of krax's own variables.
+#[derive(Clone, Debug, Default)]
+pub struct PaneEnv {
+    pub base: Option<Env>,
+    /// Set for this pane alone; these win.
+    pub vars: BTreeMap<String, String>,
+}
+
+impl From<Option<Env>> for PaneEnv {
+    fn from(base: Option<Env>) -> Self {
+        PaneEnv {
+            base,
+            vars: BTreeMap::new(),
+        }
+    }
 }
 
 /// An environment shared by the panes that inherit it.
