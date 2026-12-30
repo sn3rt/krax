@@ -654,11 +654,7 @@ impl State {
             let text = text.join("\n");
             p.term.scroll_bottom();
             let n = b - a + 1;
-            if let Some(c) = self.clients.get_mut(&cid) {
-                c.passthrough.extend_from_slice(
-                    format!("\x1b]52;c;{}\x07", base64(text.as_bytes())).as_bytes(),
-                );
-            }
+            self.copy_text(cid, text);
             self.set_mode(cid, Mode::Normal);
             self.set_message(
                 cid,
@@ -1129,13 +1125,19 @@ impl State {
         let Some(text) = self.panes.get(&pane).and_then(|p| p.term.selected_text()) else {
             return false;
         };
+        self.copy_text(cid, text);
+        self.set_message(cid, "copied");
+        true
+    }
+
+    /// Put text on the clipboard of `cid`'s terminal (OSC 52) and keep it
+    /// for middle-click paste.
+    fn copy_text(&mut self, cid: ClientId, text: String) {
         if let Some(c) = self.clients.get_mut(&cid) {
             c.passthrough
                 .extend_from_slice(format!("\x1b]52;c;{}\x07", base64(text.as_bytes())).as_bytes());
         }
         self.last_copy = Some(text);
-        self.set_message(cid, "copied");
-        true
     }
 
     fn pane_origin(&self, sid: SessionId, pane: PaneId) -> Option<(u16, u16)> {

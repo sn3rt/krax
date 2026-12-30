@@ -73,6 +73,41 @@ impl Krax {
             .to_string()
     }
 
+    /// A session "work" on server `inner`, attached from a pane of server
+    /// `outer`: what is sent to `outer` is typed at the client, and
+    /// `outer`'s screen is what the client shows.
+    fn attached(test: &str, init: &str) -> Krax {
+        let k = Krax::new(test);
+        let dir = k.root.join("config").join("krax");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("init.lua"), init).unwrap();
+        let new = ["new", "-d", "-s", "work", "--", "/bin/sh"];
+        assert!(k.run("inner", &new).status.success());
+        // The outer server only stands in for a terminal: no config.
+        std::fs::write(dir.join("init.lua"), "").unwrap();
+        let attach = format!(
+            "XDG_RUNTIME_DIR={} exec {BIN} -f -L inner attach -t work",
+            k.root.join("rt").display()
+        );
+        let host = ["new", "-d", "-s", "host", "--", "/bin/sh", "-c", &attach];
+        assert!(k.run("outer", &host).status.success());
+        k.wait_for("client attached", || {
+            k.result("inner", "sessions", &[])[0]["attached"] == json!(1)
+        });
+        k.wait_for("the client's screen", || k.screen("outer").contains("work"));
+        k
+    }
+
+    /// Type at the attached client (raw terminal input).
+    fn client_types(&self, bytes: &str) {
+        assert!(self.run("outer", &["send", bytes]).status.success());
+    }
+
+    /// Type into the inner session's focused pane.
+    fn pane_types(&self, text: &str) {
+        assert!(self.run("inner", &["send", text]).status.success());
+    }
+
     /// Poll until `f` holds (servers and shells start asynchronously).
     fn wait_for(&self, what: &str, mut f: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -828,5 +863,30 @@ krax.keys["alt+x"] = false
     k.wait_for("scratch float", || {
         let s = k.screen("outer");
         s.contains("─ scratch") && !s.contains("─ keys ─")
+    });
+}
+
+/// Text copied in scroll mode is what a middle click pastes, the same as
+/// text copied with the mouse.
+#[test]
+fn a_middle_click_pastes_what_scroll_mode_copied() {
+    let k = Krax::attached("scrollpaste", "");
+    k.pane_types("printf 'grab-%s\\n' me\r");
+    k.wait_for("the output", || k.screen("inner").contains("grab-me"));
+    // Up from the prompt to the output line, then copy it.
+    k.client_types("\x1bu");
+    k.wait_for("scroll mode", || k.screen("outer").contains("SCROLL"));
+    let row = |s: String| s.lines().position(|l| l.trim_end() == "grab-me");
+    let up = k.result("inner", "panes", &[])[0]["rows"].as_u64().unwrap() as usize
+        - 1
+        - row(k.screen("inner")).unwrap();
+    k.client_types(&"k".repeat(up));
+    k.client_types("Vy");
+    k.wait_for("copied", || k.screen("outer").contains("copied"));
+    k.client_types("\x1b[<1;1;1M\x1b[<1;1;1m");
+    k.wait_for("the paste", || {
+        k.screen("inner")
+            .lines()
+            .any(|l| l.trim_end() == "$ grab-me")
     });
 }

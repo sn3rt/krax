@@ -319,8 +319,8 @@ pub struct State {
     /// The most recently attached client's terminal colours, which panes
     /// report to their programs (OSC 10/11/4).
     pub host_colors: Option<HostColors>,
-    /// The text last copied with the mouse, for middle-click paste (krax
-    /// can write the outer clipboard but not read it back).
+    /// The text last copied in krax, for middle-click paste (krax can
+    /// write the outer clipboard but not read it back).
     pub last_copy: Option<String>,
 }
 
