@@ -298,6 +298,15 @@ pub fn diff(
         Some(p) => p.cols != next.cols || p.rows != next.rows,
         None => true,
     };
+    let cursor_moved = prev_cursor != Some(cursor);
+    // The character under a cursor that moved is sent again. Some terminals
+    // (forn) only draw when text was written, so a bare move would stay
+    // invisible until the next key.
+    let under_cursor = (cursor_moved && cursor.x < next.cols && cursor.y < next.rows).then(|| {
+        let i = next.idx(cursor.x, cursor.y);
+        // On the second half of a wide character: its first half.
+        i - usize::from(next.cells[i].width == 0 && cursor.x > 0)
+    });
     let start_len = out.len();
     out.extend_from_slice(b"\x1b[?2026h\x1b[?25l");
     let body_start = out.len();
@@ -321,11 +330,11 @@ pub fn diff(
             let tail_changed = cell.width == 2
                 && x + 1 < next.cols
                 && prev.is_some_and(|p| p.cells[i + 1] != next.cells[i + 1]);
-            if cell.width == 0 || !(changed || tail_changed) {
+            if cell.width == 0 || !(changed || tail_changed || under_cursor == Some(i)) {
                 x += 1;
                 continue;
             }
-            if full && cell.width == 1 && *cell == Cell::default() {
+            if full && cell.width == 1 && *cell == Cell::default() && under_cursor != Some(i) {
                 // Already cleared by ED 2.
                 x += 1;
                 continue;
@@ -361,7 +370,6 @@ pub fn diff(
     if cur_link.is_some() {
         write_link(out, None);
     }
-    let cursor_moved = prev_cursor != Some(cursor);
     if out.len() == body_start && !cursor_moved {
         // Nothing changed at all.
         out.truncate(start_len);
@@ -505,6 +513,38 @@ mod tests {
         assert!(!s.contains("\x1b]"), "{s:?}");
         assert!(!s.contains(['\x07', '\u{9b}', '\x7f']), "{s:?}");
         assert!(s.contains("52;c;QQ=="), "the rest is shown: {s:?}");
+    }
+
+    #[test]
+    fn a_moved_cursor_gets_drawn() {
+        use libghostty_vt::render::{Dirty, RenderState};
+        let mut g = Grid::new(10, 2);
+        g.put_str(0, 1, "ab日c", Style::default(), 10);
+        let at = |x| CursorState {
+            x,
+            y: 1,
+            ..cursor()
+        };
+        let mut term = libghostty_vt::Terminal::new(10, 2).unwrap();
+        let mut state = RenderState::new().unwrap();
+        let mut out = Vec::new();
+        diff(None, &g, at(6), None, &mut out);
+        term.vt_write(&out);
+        let _ = state.update(&term).unwrap().clean();
+        // Back over the text, both halves of the wide character included.
+        for x in (0..6).rev() {
+            let mut out = Vec::new();
+            diff(Some(&g), &g, at(x), Some(at(x + 1)), &mut out);
+            term.vt_write(&out);
+            let s = state.update(&term).unwrap();
+            assert!(!matches!(s.dirty().unwrap(), Dirty::Clean), "column {x}");
+            assert_eq!(s.cursor().unwrap().viewport.map(|v| v.x), Some(x));
+            let _ = s.clean();
+        }
+        let mut out = Vec::new();
+        diff(Some(&g), &g, at(1), Some(at(2)), &mut out);
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("b") && !s.contains(['a', 'c', '日']), "{s:?}");
     }
 
     #[test]
