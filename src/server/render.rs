@@ -163,6 +163,11 @@ impl State {
             .map(|(_, _, i)| *i)
     }
 
+    /// Until the first pane stuck in a batched redraw is shown regardless.
+    pub fn hold_left(&self) -> Option<std::time::Duration> {
+        self.panes.values().filter_map(|p| p.term.hold_left()).min()
+    }
+
     /// Pull fresh screen contents from every pane.
     pub fn refresh_panes(&mut self) {
         for p in self.panes.values_mut() {

@@ -5,6 +5,7 @@
 
 use std::cell::{Cell as StdCell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use libghostty_vt::{
@@ -215,6 +216,15 @@ impl effect::OnClipboardWrite for Collector {
     }
 }
 
+/// How a program starts a batched redraw.
+const HOLD_START: &[u8] = b"\x1b[?2026h";
+/// The longest one is waited for, as in other terminals.
+const HOLD_LIMIT: Duration = Duration::from_secs(1);
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
 pub struct Term {
     terminal: Terminal<'static>,
     render_state: RenderState<'static>,
@@ -235,6 +245,8 @@ pub struct Term {
     cache: Vec<Cell>,
     cursor: PaneCursor,
     force: bool,
+    /// When the batched redraw we are in the middle of began.
+    held_since: Option<Instant>,
     /// Where a mouse selection started (viewport column, row), while dragging.
     sel_anchor: Option<(u16, u16)>,
     sel_rect: bool,
@@ -324,6 +336,7 @@ impl Term {
                 blink: false,
             },
             force: true,
+            held_since: None,
             sel_anchor: None,
             sel_rect: false,
             sel_rows: vec![None; rows as usize],
@@ -339,8 +352,34 @@ impl Term {
         self.rows
     }
 
-    pub fn write(&mut self, bytes: &[u8]) {
+    pub fn write(&mut self, mut bytes: &[u8]) {
+        // A batched redraw may start right behind the end of the last one.
+        // Keep what is finished before going into it, or a program that
+        // redraws without a pause would never be seen to change.
+        while let Some(at) = find(bytes, HOLD_START) {
+            let (done, rest) = bytes.split_at(at);
+            self.terminal.vt_write(done);
+            if !self.mode(Mode::SYNC_OUTPUT) {
+                self.held_since = None;
+                self.refresh();
+            }
+            self.terminal.vt_write(HOLD_START);
+            self.held_since.get_or_insert_with(Instant::now);
+            bytes = &rest[HOLD_START.len()..];
+        }
         self.terminal.vt_write(bytes);
+        if !self.mode(Mode::SYNC_OUTPUT) {
+            self.held_since = None;
+        } else {
+            self.held_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// While the program is in the middle of a batched redraw (synchronized
+    /// output, mode 2026): how long until we show it regardless.
+    pub fn hold_left(&self) -> Option<Duration> {
+        self.held_since
+            .map(|at| HOLD_LIMIT.saturating_sub(at.elapsed()))
     }
 
     /// Report the outer terminal's colours as this terminal's defaults, so
@@ -597,7 +636,20 @@ impl Term {
     }
 
     /// Pull the latest screen into the cell cache. Returns whether anything changed.
+    ///
+    /// During a batched redraw the last finished picture stays: half of the
+    /// next one would have the cursor jump about and parts blink.
     pub fn refresh(&mut self) -> bool {
+        if let Some(left) = self.hold_left()
+            && self.mode(Mode::SYNC_OUTPUT)
+        {
+            if !left.is_zero() {
+                return false;
+            }
+            // It takes too long, or the program died halfway: carry on.
+            let _ = self.terminal.set_mode(Mode::SYNC_OUTPUT, false);
+        }
+        self.held_since = None;
         let Ok(snapshot) = self.render_state.update(&self.terminal) else {
             return false;
         };
@@ -1303,6 +1355,37 @@ mod tests {
                 .unwrap();
             assert!(!inner.contains(['\x1b', '\u{9b}']), "{out:?}");
         }
+    }
+
+    #[test]
+    fn a_batched_redraw_shows_only_when_finished() {
+        let mut t = Term::new(20, 2, 10, super::super::pty::DEFAULT_CELL, true).unwrap();
+        t.write(b"one");
+        t.refresh();
+        let before = t.cursor();
+        t.write(b"\x1b[?2026h\x1b[?25l\x1b[Htw");
+        assert!(!t.refresh());
+        assert_eq!((t.cell(0, 0).text.as_str(), t.cursor()), ("o", before));
+        assert!(t.hold_left().is_some());
+
+        // The next one starts at once: what was finished in between counts.
+        t.write(b"o!\x1b[?25h\x1b[?2026l\x1b[?2026h\x1b[H\x1b[2J");
+        t.refresh();
+        assert_eq!(t.cell(3, 0).text, "!");
+        assert_eq!((t.cursor().x, t.cursor().visible), (4, true));
+
+        // One that never ends is shown after a while.
+        t.held_since = Instant::now().checked_sub(HOLD_LIMIT);
+        assert!(t.refresh());
+        assert_eq!(t.cell(3, 0).text, " ");
+        assert!(t.hold_left().is_none());
+        t.write(b"x");
+        assert!(t.refresh());
+
+        // Resizing ends it too.
+        t.write(b"\x1b[?2026h");
+        t.resize(30, 2, super::super::pty::DEFAULT_CELL);
+        assert!(t.refresh());
     }
 
     #[test]

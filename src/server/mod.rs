@@ -317,6 +317,13 @@ impl Server {
                     st.dirty = true;
                 }
             }
+            {
+                // A batched redraw that never got finished.
+                let mut st = self.state.borrow_mut();
+                if st.hold_left().is_some_and(|left| left.is_zero()) {
+                    st.dirty = true;
+                }
+            }
             if self.state.borrow().dirty && self.last_render.elapsed() >= FRAME {
                 self.render();
             }
@@ -394,6 +401,9 @@ impl Server {
             .map(|at| HANGUP_GRACE.saturating_sub(at.elapsed()))
             .min()
         {
+            t = t.min(left);
+        }
+        if let Some(left) = st.hold_left() {
             t = t.min(left);
         }
         // Wake for message expiry and API idle checks.

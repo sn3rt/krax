@@ -1333,3 +1333,20 @@ fn a_folder_argument_opens_that_folders_session() {
     assert!(err.contains("no folder or command named 'atach'"), "{err}");
     assert!(!k.run("inner", &["a/api", "ls"]).status.success());
 }
+
+/// A program that dies in the middle of a batched redraw doesn't leave its
+/// pane frozen.
+#[test]
+fn an_unfinished_redraw_is_shown_in_the_end() {
+    let k = Krax::attached("hold", "");
+    // The marker is put together by printf: only its output has it whole.
+    k.pane_types("clear; printf '\\033[?2026h%s-%s' half done; sleep 60\r");
+    k.wait_for("the program to draw", || {
+        k.screen("inner").contains("half-done")
+    });
+    assert!(
+        !k.screen("outer").contains("half-done"),
+        "held back at first"
+    );
+    k.wait_for("it to show", || k.screen("outer").contains("half-done"));
+}
