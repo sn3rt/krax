@@ -45,6 +45,27 @@
 
         ghosttyLib = ghostty.packages.${system}.libghostty-vt;
 
+        muslTarget = "${pkgs.stdenv.hostPlatform.parsed.cpu.name}-unknown-linux-musl";
+        zigMuslTarget = "${pkgs.stdenv.hostPlatform.parsed.cpu.name}-linux-musl";
+        muslTargetUnderscore = pkgs.lib.replaceStrings [ "-" ] [ "_" ] muslTarget;
+        muslTargetUpper = pkgs.lib.toUpper muslTargetUnderscore;
+        muslCc = pkgs.pkgsStatic.stdenv.cc;
+
+        ghosttyLibStatic = ghosttyLib.overrideAttrs (old: {
+          zigBuildFlags = (old.zigBuildFlags or [ ]) ++ [
+            "-Dtarget=${zigMuslTarget}"
+          ];
+        });
+
+        rustToolchainStatic = rustToolchain.override {
+          targets = [ muslTarget ];
+        };
+
+        rustPlatformStatic = pkgs.makeRustPlatform {
+          cargo = rustToolchainStatic;
+          rustc = rustToolchainStatic;
+        };
+
         krax = rustPlatform.buildRustPackage {
           pname = "krax";
           version = "0.1.0";
@@ -79,10 +100,58 @@
             ];
           };
         };
+
+        kraxStatic = rustPlatformStatic.buildRustPackage (
+          {
+            pname = "krax-static";
+            version = "0.1.0";
+            src = pkgs.lib.cleanSource ./.;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+              allowBuiltinFetchGit = true;
+            };
+
+            nativeBuildInputs = [
+              pkgs.pkg-config
+            ];
+            buildInputs = [ ghosttyLibStatic ];
+
+            buildPhase = ''
+              runHook preBuild
+              export PKG_CONFIG_ALLOW_CROSS=1
+              cargo build --release --offline --target ${muslTarget}
+              runHook postBuild
+            '';
+
+            installPhase = ''
+              runHook preInstall
+              install -Dm755 target/${muslTarget}/release/krax $out/bin/krax
+              runHook postInstall
+            '';
+
+            doCheck = false;
+
+            meta = {
+              description = "Static musl build of krax for portable use across Linux distros";
+              mainProgram = "krax";
+              platforms = [
+                "x86_64-linux"
+                "aarch64-linux"
+              ];
+            };
+          }
+          // {
+            "CC_${muslTargetUnderscore}" = "${muslCc}/bin/${muslCc.targetPrefix}cc";
+            "AR_${muslTargetUnderscore}" = "${muslCc}/bin/${muslCc.targetPrefix}ar";
+            "CARGO_TARGET_${muslTargetUpper}_LINKER" = "${muslCc}/bin/${muslCc.targetPrefix}cc";
+            "CARGO_TARGET_${muslTargetUpper}_RUSTFLAGS" = "-C target-feature=+crt-static";
+          }
+        );
       in
       {
         packages = {
           inherit krax;
+          static = kraxStatic;
           default = krax;
         };
 
