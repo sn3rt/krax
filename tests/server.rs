@@ -1407,3 +1407,39 @@ fn a_session_can_change_its_folder() {
     assert!(k.run("inner", &["cd", "-t", "work"]).status.success());
     assert_eq!(cwd(), at("."));
 }
+
+/// With `krax shell-init` the shell goes along with `krax cd`, and a pane
+/// that later returns to its old folder is really there again.
+#[test]
+fn the_shell_follows_krax_cd() {
+    let k = Krax::attached("shellinit", "");
+    std::fs::create_dir_all(k.root.join("new one")).unwrap();
+    let at = |d: &str| json!(k.root.join(d).canonicalize().unwrap().to_str().unwrap());
+    let cwd = || k.result("inner", "session", &[])["cwd"].clone();
+    let pane_in = |d: &str| k.wait_for(d, || focused_pane(&k)["cwd"] == at(d));
+
+    let bin = std::path::Path::new(BIN).parent().unwrap().display();
+    k.pane_types(&format!("PATH={bin}:$PATH exec bash --norc --noprofile\r"));
+    k.wait_for("bash", || focused_pane(&k)["process"] == json!("bash"));
+    k.pane_types("eval \"$(krax shell-init)\"\r");
+    k.pane_types("krax cd 'new one' -L inner\r");
+    pane_in("new one");
+    assert_eq!(cwd(), at("new one"));
+
+    // A folder that isn't there moves neither; another session, not the shell.
+    k.pane_types("krax cd nowhere -L inner; echo failed=$?\r");
+    k.wait_for("the error", || k.screen("inner").contains("failed=1"));
+    k.pane_types("krax cd .. -t work -L inner; echo other=$?\r");
+    k.wait_for("-t", || k.screen("inner").contains("other=0"));
+    assert_eq!(cwd(), at("."));
+    pane_in("new one");
+
+    // Left behind, away and back: its own folder counts.
+    k.pane_types("builtin cd /\r");
+    k.wait_for("/", || focused_pane(&k)["cwd"] == json!("/"));
+    std::thread::sleep(Duration::from_millis(2500));
+    k.pane_types("builtin cd -\r");
+    pane_in("new one");
+    act(&k, json!({ "__krax_action": "tab.new" }));
+    pane_in("new one");
+}

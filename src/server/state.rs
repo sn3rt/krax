@@ -1471,6 +1471,11 @@ impl State {
                 p.process = name;
                 changed = true;
             }
+            // It went somewhere: from now on its own folder counts, also if
+            // it comes back.
+            if p.left_behind.is_some() && p.cwd() != p.left_behind {
+                p.left_behind = None;
+            }
         }
         for s in self.sessions.iter_mut() {
             for t in s.tabs.iter_mut() {

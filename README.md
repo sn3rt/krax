@@ -34,7 +34,13 @@ krax float --wait -- fzf  # ad-hoc float in the current session; exit code passe
 
 Inside a pane, `$KRAX` is set; `krax` refuses to nest unless given `-f`.
 
-**Changing folder:** `krax cd` in a pane, or alt+shift+d from anywhere, gives the session a new folder. New tabs, splits and floats then start there, and `krax <folder>` finds the session by it. Programs already running stay where they are, and the session keeps its name. Going somewhere else in a pane (`cd`) makes that pane's own folder count again for what you open from it. A float that is already running keeps its folder too, unless it is `per_cwd` or `per_git`: those open a new instance for the new one.
+**Changing folder:** `krax cd` in a pane, or alt+shift+d from anywhere, gives the session a new folder. New tabs, splits and floats then start there, and `krax <folder>` finds the session by it. Programs already running stay where they are, and the session keeps its name. To have the shell you type `krax cd` in go there too, add this to `~/.zshrc` or `~/.bashrc` (a program can't move the shell that ran it):
+
+```sh
+command -v krax >/dev/null && eval "$(krax shell-init)"
+```
+
+Going somewhere else in a pane (`cd`) makes that pane's own folder count again for what you open from it. A float that is already running keeps its folder too, unless it is `per_cwd` or `per_git`: those open a new instance for the new one.
 
 When a session ends (you `exit` its last shell, or `krax kill` it), you leave krax with it. You aren't moved into another session that happens to be running; that one keeps running in the background. Killing your own session from the picker is the exception: you're still picking, so you stay in the picker.
 

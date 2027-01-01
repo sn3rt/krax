@@ -29,9 +29,10 @@ use proto::AttachTarget;
     about = "A terminal multiplexer driven by Alt chords"
 )]
 struct Cli {
-    /// Server name: each name is a separate server with its own sessions.
-    #[arg(short = 'L', long = "server", global = true, default_value = "default")]
-    server: String,
+    /// Server name: each name is a separate server with its own sessions
+    /// (defaults to `$KRAX_SERVER`, or `"default"` when unset).
+    #[arg(short = 'L', long = "server", global = true)]
+    server: Option<String>,
     /// Config file to load when this command starts the server.
     #[arg(long, global = true)]
     config: Option<PathBuf>,
@@ -87,6 +88,8 @@ enum Cmd {
     /// Rename a session.
     Rename { old: String, new: String },
     /// Change a session's folder: new tabs, panes and floats start there.
+    ///
+    /// Your shell goes along if its startup file has the `shell-init` line.
     Cd {
         /// The new folder (default: the current one).
         dir: Option<PathBuf>,
@@ -140,6 +143,10 @@ enum Cmd {
     },
     /// Print the plain-Lua client library other programs use to talk to krax.
     LuaApi,
+    /// Print the zsh/bash hook that lets the shell follow `krax cd`.
+    ///
+    /// Add to ~/.zshrc or ~/.bashrc: eval "$(krax shell-init)"
+    ShellInit,
     /// Check a config file without starting anything.
     Config {
         #[command(subcommand)]
@@ -213,7 +220,10 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         config: cli.config.clone(),
         no_plugins: cli.no_plugins,
     };
-    let server = cli.server.clone();
+    let server = cli
+        .server
+        .or_else(|| std::env::var("KRAX_SERVER").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "default".to_string());
     let Some(cmd) = cli.cmd else {
         let dir = cli.path.as_deref().map(folder).transpose()?;
         nesting_guard(cli.force)?;
@@ -427,6 +437,10 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 Err(e) => proto::api_err(e.to_string()),
             };
             println!("{}", serde_json::to_string(&reply)?);
+            Ok(0)
+        }
+        Cmd::ShellInit => {
+            print!("{}", include_str!("shell-init.sh"));
             Ok(0)
         }
         Cmd::LuaApi => {
