@@ -113,6 +113,7 @@
 
             nativeBuildInputs = [
               pkgs.pkg-config
+              pkgs.removeReferencesTo
             ];
             buildInputs = [ ghosttyLibStatic ];
 
@@ -129,6 +130,12 @@
               runHook postInstall
             '';
 
+            postFixup = ''
+              remove-references-to -t ${rustToolchainStatic} $out/bin/*
+            '';
+
+            allowedReferences = [ ];
+
             doCheck = false;
 
             meta = {
@@ -144,7 +151,8 @@
             "CC_${muslTargetUnderscore}" = "${muslCc}/bin/${muslCc.targetPrefix}cc";
             "AR_${muslTargetUnderscore}" = "${muslCc}/bin/${muslCc.targetPrefix}ar";
             "CARGO_TARGET_${muslTargetUpper}_LINKER" = "${muslCc}/bin/${muslCc.targetPrefix}cc";
-            "CARGO_TARGET_${muslTargetUpper}_RUSTFLAGS" = "-C target-feature=+crt-static";
+            "CARGO_TARGET_${muslTargetUpper}_RUSTFLAGS" =
+              "-C target-feature=+crt-static --remap-path-prefix=${rustToolchainStatic}=/rustc";
           }
         );
       in
