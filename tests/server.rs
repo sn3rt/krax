@@ -1350,3 +1350,60 @@ fn an_unfinished_redraw_is_shown_in_the_end() {
     );
     k.wait_for("it to show", || k.screen("outer").contains("half-done"));
 }
+
+/// `krax cd` moves the session: what is opened next starts in the new
+/// folder, also from a pane whose shell is still in the old one.
+#[test]
+fn a_session_can_change_its_folder() {
+    let k = Krax::attached(
+        "chdir",
+        "krax.floats.tool = { command = '/bin/sh', per_cwd = true, animate = false }",
+    );
+    for d in ["one", "two", "three"] {
+        std::fs::create_dir_all(k.root.join(d)).unwrap();
+    }
+    let at = |d: &str| json!(k.root.join(d).canonicalize().unwrap().to_str().unwrap());
+    let cwd = || k.result("inner", "session", &[])["cwd"].clone();
+    let pane_in = |d: &str| {
+        k.wait_for(d, || focused_pane(&k)["cwd"] == at(d));
+    };
+    let toggle = json!({ "__krax_action": "float.toggle", "name": "tool" });
+    let tab = json!({ "__krax_action": "tab.new" });
+
+    act(&k, toggle.clone());
+    pane_in(".");
+    act(&k, toggle.clone());
+
+    // From the pane's own shell, which stays where it is.
+    k.pane_types(&format!("{BIN} -L inner cd one\r"));
+    k.wait_for("the new folder", || cwd() == at("one"));
+    pane_in(".");
+    act(&k, toggle.clone());
+    pane_in("one");
+    act(&k, toggle);
+    act(&k, tab.clone());
+    pane_in("one");
+
+    // A pane that goes elsewhere afterwards counts again.
+    k.pane_types("cd ../three\r");
+    pane_in("three");
+    act(&k, tab.clone());
+    pane_in("three");
+
+    // The prompt starts from the pane's folder.
+    k.client_types("\x1bD");
+    k.wait_for("the prompt", || {
+        k.screen("outer").contains("session folder:")
+    });
+    k.client_types("\x15../two\r");
+    k.wait_for("the folder from the prompt", || cwd() == at("two"));
+    act(&k, tab);
+    pane_in("two");
+
+    let out = k.run("inner", &["cd", "nowhere"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot open"));
+    assert_eq!(cwd(), at("two"));
+    assert!(k.run("inner", &["cd", "-t", "work"]).status.success());
+    assert_eq!(cwd(), at("."));
+}

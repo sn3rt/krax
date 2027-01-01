@@ -9,9 +9,10 @@ use serde_json::json;
 use super::copymode::{self, Word};
 use super::help::HelpState;
 use super::layout::{Axis, Dir, PaneId, auto_axis, can_split, neighbour};
+use super::render::shorten_home;
 use super::state::{
     ClientId, FloatOp, Job, Loc, Mode, Pane, PickerEntry, PickerState, PromptKind, PromptState,
-    ScrollState, SessionId, State, base64, float_rect, tab_rects,
+    ScrollState, SessionId, State, base64, expand_home, float_rect, tab_rects,
 };
 use crate::config::{Action, Binding, SplitKind};
 use crate::keys::{Chord, KeyCode, KeyEvent, KeyKind, Mods};
@@ -351,6 +352,16 @@ impl State {
                 );
                 Ok(())
             }
+            Action::SessionCd => {
+                let dir = self
+                    .session(sid)
+                    .and_then(|s| self.start_dir(sid, s.focused_pane()))
+                    .unwrap_or_default();
+                let current = shorten_home(&dir.to_string_lossy());
+                let kind = PromptKind::SessionCd(sid, dir);
+                self.open_prompt(cid, kind, "session folder", current, false);
+                Ok(())
+            }
             Action::Detach => {
                 self.detach_client(cid, "detached");
                 Ok(())
@@ -434,11 +445,7 @@ impl State {
     }
 
     pub fn focused_tile_cwd(&self, sid: SessionId) -> Option<PathBuf> {
-        let s = self.session(sid)?;
-        self.panes
-            .get(&s.tab().focused)
-            .and_then(|p| p.cwd())
-            .or_else(|| Some(s.cwd.clone()))
+        self.start_dir(sid, self.session(sid)?.tab().focused)
     }
 
     fn focus_pane(&mut self, sid: SessionId, pane: PaneId) {
@@ -1000,6 +1007,8 @@ impl State {
                 _ => {}
             }
         }
+        let path = matches!(p.kind, PromptKind::SessionCd(..));
+        let max = if path { 4096 } else { 64 };
         match ev.code {
             KeyCode::Esc => {
                 done(self, p.back_to_picker);
@@ -1033,11 +1042,16 @@ impl State {
             KeyCode::Char('w') if ev.mods.ctrl() => {
                 let trimmed = p.input.trim_end().len();
                 p.input.truncate(trimmed);
-                let cut = p.input.rfind(' ').map(|i| i + 1).unwrap_or(0);
+                let cut = if path {
+                    p.input.trim_end_matches('/').rfind('/')
+                } else {
+                    p.input.rfind(' ')
+                };
+                let cut = cut.map(|i| i + 1).unwrap_or(0);
                 p.input.truncate(cut);
             }
             KeyCode::Char(c)
-                if !ev.mods.ctrl() && !ev.mods.alt() && p.input.chars().count() < 64 =>
+                if !ev.mods.ctrl() && !ev.mods.alt() && p.input.chars().count() < max =>
             {
                 p.input.push(if ev.mods.shift() {
                     c.to_ascii_uppercase()
@@ -1076,6 +1090,16 @@ impl State {
                     return Ok(());
                 }
                 self.rename_session(*target, input).map(|_| ())
+            }
+            PromptKind::SessionCd(target, from) => {
+                if input.is_empty() {
+                    return Ok(());
+                }
+                let dir = from.join(expand_home(input));
+                let dir = self.chdir_session(*target, &dir)?;
+                let dir = shorten_home(&dir.to_string_lossy());
+                self.set_message(cid, format!("session folder: {dir}"));
+                Ok(())
             }
             PromptKind::NewSession => {
                 let name = (!input.is_empty()).then(|| input.to_string());

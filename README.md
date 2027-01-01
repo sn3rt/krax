@@ -26,12 +26,15 @@ krax a [-t work]          # attach (most recent session by default)
 krax ls                   # list sessions
 krax kill -t work         # kill a session
 krax rename work play
+krax cd ~/src/other       # move this session to another folder (default: the current one)
 krax kill-server
 krax float -e NO_COLOR=1 -- make  # set variables for it
 krax float --wait -- fzf  # ad-hoc float in the current session; exit code passes through
 ```
 
 Inside a pane, `$KRAX` is set; `krax` refuses to nest unless given `-f`.
+
+**Changing folder:** `krax cd` in a pane, or alt+shift+d from anywhere, gives the session a new folder. New tabs, splits and floats then start there, and `krax <folder>` finds the session by it. Programs already running stay where they are, and the session keeps its name. Going somewhere else in a pane (`cd`) makes that pane's own folder count again for what you open from it. A float that is already running keeps its folder too, unless it is `per_cwd` or `per_git`: those open a new instance for the new one.
 
 When a session ends (you `exit` its last shell, or `krax kill` it), you leave krax with it. You aren't moved into another session that happens to be running; that one keeps running in the background. Killing your own session from the picker is the exception: you're still picking, so you stay in the picker.
 
@@ -55,7 +58,7 @@ No prefix: Alt chords act directly, everything else goes to the focused pane.
 | alt+w | sessions & tabs picker | alt+shift+r | rename session |
 | alt+( / alt+) | previous / next session | alt+u | scroll / copy mode |
 | alt+g | lock (only alt+g works until pressed again) | alt+d | detach |
-| alt+? | key menu: every binding in effect | | |
+| alt+shift+d | change the session's folder | alt+? | key menu: every binding in effect |
 
 - **Moving panes:** a moved pane keeps its program and the focus. Moving the last pane out of a tab closes that tab. A terminal without the kitty keyboard protocol can't send every ctrl+alt+shift chord, so there you can bind others. For example, to swap on alt+shift, as in many tmux configs, in place of resize:
 
@@ -305,5 +308,5 @@ krax api screen_text '{"format":"vt"}'
 krax lua-api > krax.lua   # plain-Lua client for other tools (connect / fetch / verbs)
 ```
 
-- **Exposed verbs:** `sessions session tabs panes pane floats screen_text images cwd focus float_show float_hide float_toggle select_tab rename notify act verbs client`. They are the same functions the config uses as `krax.live`.
+- **Exposed verbs:** `sessions session tabs panes pane floats screen_text images cwd focus float_show float_hide float_toggle select_tab rename chdir notify act verbs client`. They are the same functions the config uses as `krax.live`.
 - **CLI-only verbs** (`new_session kill_session float_open send kill_server`) give the same power as a shell running as your user. Only same-uid peers are accepted.

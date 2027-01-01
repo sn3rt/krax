@@ -360,7 +360,11 @@ impl LuaHost {
         };
         let mut lua_args = MultiValue::new();
         for a in args {
-            lua_args.push_back(self.lua.to_value(a).map_err(lua_err)?);
+            // An argument left out: nil, where serde's null is userdata.
+            lua_args.push_back(match a {
+                Json::Null => Value::Nil,
+                a => self.lua.to_value(a).map_err(lua_err)?,
+            });
         }
         let out: MultiValue = f.call(lua_args).map_err(|e| first_line(&e.to_string()))?;
         out.into_iter()

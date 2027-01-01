@@ -57,6 +57,8 @@ pub enum Action {
     SessionPrev,
     SessionNew,
     SessionRename,
+    /// Ask for a folder and make it the session's.
+    SessionCd,
     Detach,
     Lock,
     Scroll,
@@ -96,6 +98,7 @@ impl Action {
             Action::SessionPrev => "session.prev",
             Action::SessionNew => "session.new",
             Action::SessionRename => "session.rename",
+            Action::SessionCd => "session.cd",
             Action::Detach => "detach",
             Action::Lock => "lock",
             Action::Scroll => "scroll",
@@ -159,6 +162,7 @@ impl Action {
             "session.prev" => Action::SessionPrev,
             "session.new" => Action::SessionNew,
             "session.rename" => Action::SessionRename,
+            "session.cd" => Action::SessionCd,
             "detach" => Action::Detach,
             "lock" => Action::Lock,
             "scroll" => Action::Scroll,
@@ -804,6 +808,7 @@ pub fn default_keys() -> HashMap<Chord, Binding> {
     bind(&mut m, "alt+shift+f", FloatHideAll);
     bind(&mut m, "alt+w", SessionPicker);
     bind(&mut m, "alt+shift+r", SessionRename);
+    bind(&mut m, "alt+shift+d", SessionCd);
     bind(&mut m, "alt+(", SessionPrev);
     bind(&mut m, "alt+)", SessionNext);
     bind(&mut m, "alt+u", Scroll);

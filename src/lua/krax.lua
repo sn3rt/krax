@@ -330,6 +330,7 @@ local VERBS = {
   "float_toggle",
   "select_tab",
   "rename",
+  "chdir",
   "notify",
   "act",
   "verbs",

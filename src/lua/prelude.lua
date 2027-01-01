@@ -93,6 +93,7 @@ krax.action = {
     prev = function() return act("session.prev") end,
     new = function() return act("session.new") end,
     rename = function() return act("session.rename") end,
+    cd = function() return act("session.cd") end,
   },
 }
 

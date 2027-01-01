@@ -31,6 +31,9 @@ pub struct Pane {
     pub term: Term,
     /// Working directory reported by the shell (OSC 7), if any.
     pub osc_cwd: Option<String>,
+    /// Where the pane was when its session's folder changed. Until it goes
+    /// somewhere else, what is opened from it starts in the session's folder.
+    pub left_behind: Option<PathBuf>,
     pub process: String,
     /// Exit code once the child has gone (for floats that stay open).
     pub exited: Option<i32>,
@@ -262,6 +265,8 @@ pub struct PickerState {
 pub enum PromptKind {
     RenameTab,
     RenameSession(SessionId),
+    /// A new folder for the session; relative ones start from this one.
+    SessionCd(SessionId, PathBuf),
     NewSession,
     KillSession(SessionId),
     /// y closes the pane (or the float it is in).
@@ -519,7 +524,7 @@ impl State {
         self.sessions.iter().find(|s| s.name == name)
     }
 
-    /// The session that was started in `dir`: the one named after it if there
+    /// The session whose folder is `dir`: the one named after it if there
     /// are more, else the one used last.
     pub fn session_in_dir(&self, dir: &Path) -> Option<SessionId> {
         let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
@@ -708,6 +713,7 @@ impl State {
                 pty,
                 term,
                 osc_cwd: None,
+                left_behind: None,
                 process,
                 exited: None,
                 hung_up: None,
@@ -1036,6 +1042,42 @@ impl State {
         Ok(name)
     }
 
+    /// Make `dir` the session's folder. Running programs stay where they are;
+    /// what is opened from now on starts there, also from a pane that is
+    /// still in an old folder.
+    pub fn chdir_session(&mut self, sid: SessionId, dir: &Path) -> Result<PathBuf, String> {
+        if !dir.is_absolute() {
+            return Err(format!("{} is not an absolute path", dir.display()));
+        }
+        let dir = dir
+            .canonicalize()
+            .map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
+        if !dir.is_dir() {
+            return Err(format!("{} is not a folder", dir.display()));
+        }
+        let s = self.session_mut(sid).ok_or("no such session")?;
+        s.cwd = dir.clone();
+        let mut panes: Vec<PaneId> = s.tabs.iter().flat_map(|t| t.root.panes()).collect();
+        panes.extend(s.floats.iter().map(|f| f.pane));
+        for id in panes {
+            if let Some(p) = self.panes.get_mut(&id) {
+                p.left_behind = p.cwd();
+            }
+        }
+        self.dirty = true;
+        Ok(dir)
+    }
+
+    /// Where something opened from `pane` starts: the pane's own directory,
+    /// or the session's if the pane was left behind when that changed.
+    pub fn start_dir(&self, sid: SessionId, pane: PaneId) -> Option<PathBuf> {
+        let s = self.session(sid)?;
+        self.panes
+            .get(&pane)
+            .and_then(|p| p.cwd().filter(|c| p.left_behind.as_ref() != Some(c)))
+            .or_else(|| Some(s.cwd.clone()))
+    }
+
     pub fn new_tab(&mut self, sid: SessionId, cwd: Option<PathBuf>) -> Result<(), String> {
         let (name, cols, rows, scwd, env) = {
             let s = self.session(sid).ok_or("no such session")?;
@@ -1341,11 +1383,7 @@ impl State {
         match &spec.cwd {
             FloatCwd::Pane => {
                 // The tiled pane's directory, even when a float has focus.
-                let pane = s.tab().focused;
-                self.panes
-                    .get(&pane)
-                    .and_then(|p| p.cwd())
-                    .or(Some(s.cwd.clone()))
+                self.start_dir(sid, s.tab().focused)
             }
             FloatCwd::Session => Some(s.cwd.clone()),
             FloatCwd::Path(p) => Some(PathBuf::from(expand_home(p))),
@@ -1510,6 +1548,11 @@ pub fn unix_now() -> u64 {
 }
 
 pub fn expand_home(p: &str) -> String {
+    if p == "~"
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return home;
+    }
     if let Some(rest) = p.strip_prefix("~/")
         && let Ok(home) = std::env::var("HOME")
     {

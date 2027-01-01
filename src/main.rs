@@ -86,6 +86,14 @@ enum Cmd {
     KillServer,
     /// Rename a session.
     Rename { old: String, new: String },
+    /// Change a session's folder: new tabs, panes and floats start there.
+    Cd {
+        /// The new folder (default: the current one).
+        dir: Option<PathBuf>,
+        /// Session to change (default: the one this pane belongs to).
+        #[arg(short = 't', long)]
+        target: Option<String>,
+    },
     /// Open an ad-hoc float in the current session running a command.
     Float {
         /// Width in percent of the session area.
@@ -357,6 +365,15 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             let result = client::unwrap_reply(r)?;
             if let Some(n) = result.first().and_then(Value::as_str) {
                 println!("{n}");
+            }
+            Ok(0)
+        }
+        Cmd::Cd { dir, target } => {
+            let dir = cwd_string(dir);
+            let r = client::call(&server, "chdir", vec![json!(dir), json!(target)], None)?;
+            let result = client::unwrap_reply(r)?;
+            if let Some(d) = result.first().and_then(Value::as_str) {
+                println!("{}", text::printable(d));
             }
             Ok(0)
         }

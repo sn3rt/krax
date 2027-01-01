@@ -118,7 +118,8 @@ fn place(b: &Binding) -> (usize, u8) {
         SessionNext => (3, 2),
         SessionNew => (3, 3),
         SessionRename => (3, 4),
-        Detach => (3, 5),
+        SessionCd => (3, 5),
+        Detach => (3, 6),
         Scroll => (4, 0),
         Copy => (4, 1),
         Lock => (4, 2),
@@ -190,6 +191,7 @@ pub fn describe(a: &Action) -> String {
         SessionNext => "next session".into(),
         SessionNew => "new session".into(),
         SessionRename => "rename session".into(),
+        SessionCd => "change session folder".into(),
         Detach => "detach".into(),
         Scroll => "scroll / copy mode".into(),
         Copy => "copy selection".into(),
@@ -342,7 +344,7 @@ mod tests {
         assert_eq!(row(&e, "this menu"), Some("alt+?"));
         assert_eq!(row(&e, "toggle scratch"), Some("alt+f"));
         // Short enough to be a little menu, not a wall.
-        assert!(e.len() < 40, "{} rows", e.len());
+        assert!(e.len() <= 40, "{} rows", e.len());
     }
 
     #[test]

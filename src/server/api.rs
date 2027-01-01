@@ -1,11 +1,13 @@
 //! The verbs behind `krax.live` (in-process Lua and the socket API share
 //! them) and the CLI-only control verbs.
 
+use std::path::Path;
+
 use serde_json::{Value, json};
 
 use super::layout::PaneId;
 use super::pty::Env;
-use super::state::{ConnId, FloatOp, Loc, SessionId, State};
+use super::state::{ConnId, FloatOp, Loc, SessionId, State, expand_home};
 use super::term::ScreenFormat;
 use crate::config::{Action, FloatCwd, FloatSpec};
 
@@ -30,6 +32,7 @@ pub const REMOTE_VERBS: &[&str] = &[
     "float_toggle",
     "select_tab",
     "rename",
+    "chdir",
     "notify",
     "act",
     "verbs",
@@ -238,6 +241,15 @@ impl State {
                     .to_string();
                 let sid = self.resolve_session(arg(1))?;
                 vec![json!(self.rename_session(sid, &name)?)]
+            }
+            "chdir" => {
+                let dir = arg(0)
+                    .and_then(Value::as_str)
+                    .ok_or("chdir needs a folder")?
+                    .to_string();
+                let sid = self.resolve_session(arg(1))?;
+                let dir = self.chdir_session(sid, Path::new(&expand_home(&dir)))?;
+                vec![json!(dir.to_string_lossy())]
             }
             "notify" => {
                 let text = match arg(0) {

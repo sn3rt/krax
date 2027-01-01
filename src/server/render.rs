@@ -1423,7 +1423,7 @@ fn clock() -> String {
     format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
 }
 
-fn shorten_home(path: &str) -> String {
+pub(super) fn shorten_home(path: &str) -> String {
     if let Ok(home) = std::env::var("HOME")
         && !home.is_empty()
         && let Some(rest) = path.strip_prefix(&home)
